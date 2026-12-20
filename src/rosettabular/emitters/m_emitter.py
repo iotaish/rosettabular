@@ -102,7 +102,11 @@ _SIMPLE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 def _escape_string(value: str) -> str:
-    return '"' + value.replace('"', '""') + '"'
+    # Escape '#(' first so literal text like "#(lf)" survives a roundtrip, then
+    # control characters as M escape sequences, then double quotes.
+    escaped = value.replace("#(", "#(#)(")
+    escaped = escaped.replace("\r", "#(cr)").replace("\n", "#(lf)").replace("\t", "#(tab)")
+    return '"' + escaped.replace('"', '""') + '"'
 
 
 def _format_ident(name: str) -> str:

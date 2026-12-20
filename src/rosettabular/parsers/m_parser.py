@@ -93,6 +93,13 @@ _M_SCALAR_FUNC_MAP: dict[str, EtlFuncName] = {
     "Date.Day": "day",
 }
 
+_M_ESCAPE_CODES: dict[str, str] = {
+    "lf": "\n",
+    "cr": "\r",
+    "tab": "\t",
+    "#": "#",
+}
+
 _KEYWORDS = frozenset(
     {
         "let",
@@ -120,6 +127,49 @@ class _Token:
     value: str
     line: int
     column: int
+
+
+def _consume_escape(
+    source: str,
+    i: int,
+    line: int,
+    col: int,
+    source_name: str,
+) -> tuple[str, int, int, int]:
+    """Decode an M escape sequence like ``#(lf)`` at position ``i`` (pointing at '#').
+
+    Returns ``(decoded_char, new_i, new_line, new_col)``.
+    """
+    end = source.find(")", i + 2)
+    if end == -1:
+        raise ParseError(
+            make_diagnostic(
+                "M_UNTERMINATED_ESCAPE",
+                "Unterminated escape sequence (expected '#(code)')",
+                source=source_name,
+                line=line,
+                column=col,
+            )
+        )
+    code = source[i + 2 : end]
+    if code not in _M_ESCAPE_CODES:
+        raise ParseError(
+            make_diagnostic(
+                "M_UNKNOWN_ESCAPE",
+                f"Unknown escape sequence '#({code})' (supported: #(lf), #(cr), #(tab), #(#))",
+                source=source_name,
+                line=line,
+                column=col,
+            )
+        )
+    new_i = end + 1
+    for k in range(i, new_i):
+        if source[k] == "\n":
+            line += 1
+            col = 1
+        else:
+            col += 1
+    return _M_ESCAPE_CODES[code], new_i, line, col
 
 
 def _tokenize(source: str, source_name: str) -> list[_Token]:
@@ -176,6 +226,10 @@ def _tokenize(source: str, source_name: str) -> list[_Token]:
             chars: list[str] = []
             while i < n:
                 c = source[i]
+                if c == "#" and i + 1 < n and source[i + 1] == "(":
+                    decoded, i, line, col = _consume_escape(source, i, line, col, source_name)
+                    chars.append(decoded)
+                    continue
                 if c == '"':
                     if i + 1 < n and source[i + 1] == '"':
                         chars.append('"')
@@ -211,6 +265,10 @@ def _tokenize(source: str, source_name: str) -> list[_Token]:
             chars = []
             while i < n:
                 c = source[i]
+                if c == "#" and i + 1 < n and source[i + 1] == "(":
+                    decoded, i, line, col = _consume_escape(source, i, line, col, source_name)
+                    chars.append(decoded)
+                    continue
                 if c == '"':
                     if i + 1 < n and source[i + 1] == '"':
                         chars.append('"')

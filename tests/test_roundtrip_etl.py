@@ -11,7 +11,7 @@ import pytest
 from rosettabular.emitters.m_emitter import emit_m
 from rosettabular.emitters.polars_emitter import emit_polars
 from rosettabular.ir.diagnostics import ParseError, UnsupportedSemanticsError
-from rosettabular.ir.etl_ir import JoinStep, SourceStep
+from rosettabular.ir.etl_ir import AddColumnStep, JoinStep, LiteralExpr, SourceStep
 from rosettabular.parsers.m_parser import parse_m
 from rosettabular.parsers.polars_parser import parse_polars
 
@@ -268,3 +268,40 @@ in
     assert df["yr"].to_list() == [2026, 2026, 2026]
     assert df["mo"].to_list() == [1, 2, 3]
     assert df["dy"].to_list() == [15, 20, 5]
+
+
+def test_m_string_escape_sequences_roundtrip() -> None:
+    m_source = (
+        "let\n"
+        '    Source = Parquet.Document(File.Contents("data/a.parquet")),\n'
+        '    Added = Table.AddColumn(Source, "note", each "line1#(lf)line2#(cr)#(tab)#(#)(lf)end"),\n'
+        '    Filled = Table.ReplaceValue(Added, null, "x#(lf)y", Replacer.ReplaceValue, {"note"})\n'
+        "in\n"
+        "    Filled\n"
+    )
+    ir1 = parse_m(m_source, source_name="esc.m")
+    added = ir1.pipelines[0].steps[1]
+    assert isinstance(added, AddColumnStep)
+    assert isinstance(added.expr, LiteralExpr)
+    assert added.expr.value == "line1\nline2\r\t#(lf)end"
+
+    m_code1 = emit_m(ir1)
+    assert "#(lf)" in m_code1
+    assert "#(cr)" in m_code1
+    assert "#(tab)" in m_code1
+    assert "#(#)(lf)" in m_code1  # literal "#(lf)" text is re-escaped
+    ir2 = parse_m(m_code1, source_name="esc2.m")
+    assert ir2 == ir1
+    assert emit_m(ir2) == m_code1  # text idempotency
+
+    # Polars roundtrip preserves the decoded control characters.
+    polars_code = emit_polars(ir1)
+    ast.parse(polars_code)
+    ir3 = parse_polars(polars_code, source_name="esc.py")
+    assert ir3 == ir1
+
+    # Unknown escape sequences are rejected with a precise diagnostic.
+    bad_m = 'let\n    Source = Parquet.Document(File.Contents("a#(xx)b.parquet"))\nin\n    Source\n'
+    with pytest.raises(ParseError) as exc:
+        parse_m(bad_m, source_name="bad.m")
+    assert exc.value.diagnostic.code == "M_UNKNOWN_ESCAPE"
