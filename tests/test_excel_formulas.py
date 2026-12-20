@@ -2,31 +2,53 @@
 
 from __future__ import annotations
 
+import shutil
+import subprocess
+from pathlib import Path
+
+import openpyxl
+import polars as pl
 import pytest
+from openpyxl.worksheet.table import Table, TableStyleInfo
 
 from rosettabular.emitters.excel_formula_emitter import (
     emit_excel_aggregate_formula,
     emit_excel_row_formula,
 )
 from rosettabular.ir import (
+    AddColumnStep,
     AggExpr,
     BinaryExpr,
     ColumnExpr,
+    ColumnIR,
     ColumnRefExpr,
     DataType,
+    Diagnostic,
     DivideExpr,
+    EtlIR,
+    EtlPipeline,
     FilteredExpr,
     IfExpr,
     LiteralExpr,
+    MeasureIR,
     MeasureRefExpr,
+    ProjectIR,
     SemanticBinaryExpr,
     SemanticIfExpr,
+    SemanticIR,
     SemanticLiteralExpr,
+    SourceStep,
+    TableIR,
     UnsupportedSemanticsError,
 )
 from rosettabular.parsers.excel_formula_parser import (
     parse_excel_aggregate_formula,
     parse_excel_row_formula,
+)
+from rosettabular.projects import (
+    ProjectBundle,
+    read_excel_project,
+    write_excel_project,
 )
 
 
@@ -357,3 +379,405 @@ def test_row_formula_text_idempotency(formula: str) -> None:
     reparsed = parse_excel_row_formula(emitted, table_name="sales", known_columns=known)
     assert reparsed == expr
     assert emit_excel_row_formula(reparsed, table_name="sales") == emitted
+
+
+# ---------------------------------------------------------------------------
+# Project-level integration tests (xlsx <-> ProjectBundle with live formulas)
+# ---------------------------------------------------------------------------
+
+
+def _formula_bundle(name: str = "formula_demo") -> ProjectBundle:
+    """Bundle whose measures/columns all map onto the formula safe subset."""
+    products_df = pl.DataFrame(
+        {
+            "product_id": [1, 2, 3],
+            "category": ["Books", "Games", "Toys"],
+        }
+    )
+    sales_df = pl.DataFrame(
+        {
+            "order_id": [101, 102, None, 104],
+            "region": ["East", "West", "East", "East"],
+            "quantity": [2, 1, 3, 1],
+            "amount": [120.5, 50.25, 180.75, 0.5],
+        }
+    )
+    tier_expr = IfExpr(
+        condition=BinaryExpr(
+            op="ge", left=ColumnRefExpr(name="amount"), right=LiteralExpr(value=100)
+        ),
+        then_expr=LiteralExpr(value="High"),
+        else_expr=LiteralExpr(value="Low"),
+    )
+    etl_ir = EtlIR(
+        pipelines=(
+            EtlPipeline(
+                name="products",
+                steps=(SourceStep(op="source", format="parquet", path="data/products.parquet"),),
+            ),
+            EtlPipeline(
+                name="sales",
+                steps=(
+                    SourceStep(op="source", format="parquet", path="data/sales.parquet"),
+                    AddColumnStep(op="add_column", name="tier", expr=tier_expr),
+                ),
+            ),
+        )
+    )
+    semantic_ir = SemanticIR(
+        tables=(
+            TableIR(
+                name="products",
+                source_path="data/products.parquet",
+                columns=(
+                    ColumnIR(name="product_id", data_type="int64"),
+                    ColumnIR(name="category", data_type="string"),
+                ),
+            ),
+            TableIR(
+                name="sales",
+                source_path="data/sales.parquet",
+                columns=(
+                    ColumnIR(name="order_id", data_type="int64"),
+                    ColumnIR(name="region", data_type="string"),
+                    ColumnIR(name="quantity", data_type="int64"),
+                    ColumnIR(name="amount", data_type="float64"),
+                ),
+                measures=(
+                    MeasureIR(
+                        name="total_amount",
+                        expr=AggExpr(func="sum", column=ColumnExpr(column="amount")),
+                    ),
+                    MeasureIR(
+                        name="order_count",
+                        expr=AggExpr(func="count", column=ColumnExpr(column="order_id")),
+                    ),
+                    MeasureIR(
+                        name="region_count",
+                        expr=AggExpr(func="count", column=ColumnExpr(column="region")),
+                    ),
+                    MeasureIR(
+                        name="avg_amount",
+                        expr=AggExpr(func="avg", column=ColumnExpr(column="amount")),
+                    ),
+                    MeasureIR(
+                        name="east_sales",
+                        expr=FilteredExpr(
+                            expr=AggExpr(func="sum", column=ColumnExpr(column="amount")),
+                            filters=(
+                                SemanticBinaryExpr(
+                                    op="eq",
+                                    left=ColumnExpr(column="region"),
+                                    right=SemanticLiteralExpr(value="East"),
+                                ),
+                            ),
+                        ),
+                    ),
+                    MeasureIR(
+                        name="big_orders",
+                        expr=FilteredExpr(
+                            expr=AggExpr(func="count", column=None),
+                            filters=(
+                                SemanticBinaryExpr(
+                                    op="ge",
+                                    left=ColumnExpr(column="amount"),
+                                    right=SemanticLiteralExpr(value=100),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        )
+    )
+    return ProjectBundle(
+        ir=ProjectIR(name=name, etl=etl_ir, semantic=semantic_ir),
+        data_tables={"products": products_df, "sales": sales_df},
+    )
+
+
+def test_written_summary_formula_strings_exact(tmp_path: Path) -> None:
+    bundle = _formula_bundle()
+    xlsx_path = tmp_path / "report.xlsx"
+    notes: list[Diagnostic] = []
+    write_excel_project(bundle, xlsx_path, diagnostics=notes)
+    assert notes == []
+
+    wb = openpyxl.load_workbook(xlsx_path, data_only=False)
+    try:
+        assert set(wb["products"].tables.keys()) == {"products"}
+        assert set(wb["sales"].tables.keys()) == {"sales"}
+        assert wb["sales"].tables["sales"].ref == "A1:E5"
+        summary = {
+            (row[0], row[1]): row[2] for row in wb["Summary"].iter_rows(min_row=2, values_only=True)
+        }
+        tier_cell = wb["sales"]["E2"].value
+    finally:
+        wb.close()
+
+    assert summary[("sales", "total_amount")] == "=SUM(sales[amount])"
+    assert summary[("sales", "order_count")] == "=COUNT(sales[order_id])"
+    assert summary[("sales", "region_count")] == "=COUNTA(sales[region])"
+    assert summary[("sales", "avg_amount")] == "=AVERAGE(sales[amount])"
+    assert summary[("sales", "east_sales")] == '=SUMIFS(sales[amount], sales[region], "East")'
+    assert summary[("sales", "big_orders")] == '=COUNTIFS(sales[amount], ">=100")'
+    assert tier_cell == '=IF((sales[[#This Row],[amount]] >= 100), "High", "Low")'
+
+
+def test_excel_formula_project_roundtrip_structural(tmp_path: Path) -> None:
+    bundle = _formula_bundle()
+    xlsx_path = tmp_path / "report.xlsx"
+    write_excel_project(bundle, xlsx_path)
+
+    b1 = read_excel_project(xlsx_path)
+    # All measures are formula-able, so the first read recovers the full semantic IR.
+    assert b1.ir.semantic == bundle.ir.semantic
+    assert {p.name: p for p in b1.ir.etl.pipelines} == {p.name: p for p in bundle.ir.etl.pipelines}
+    # The calculated column is represented in the ETL IR, not as static data.
+    assert list(b1.data_tables["sales"].columns) == [
+        "order_id",
+        "region",
+        "quantity",
+        "amount",
+    ]
+    for name, df in bundle.data_tables.items():
+        assert b1.data_tables[name].equals(df)
+
+    # Fixed point: write -> read again must be structurally identical.
+    out2 = tmp_path / "report2.xlsx"
+    write_excel_project(b1, out2)
+    b2 = read_excel_project(out2)
+    assert b2.ir.semantic == b1.ir.semantic
+    assert b2.ir.etl == b1.ir.etl
+    for name, df in b1.data_tables.items():
+        assert b2.data_tables[name].equals(df)
+
+
+def test_computed_column_roundtrip(tmp_path: Path) -> None:
+    bundle = _formula_bundle()
+    xlsx_path = tmp_path / "report.xlsx"
+    write_excel_project(bundle, xlsx_path)
+
+    loaded = read_excel_project(xlsx_path)
+    sales_pipe = next(p for p in loaded.ir.etl.pipelines if p.name == "sales")
+    add_steps = [s for s in sales_pipe.steps if isinstance(s, AddColumnStep)]
+    assert len(add_steps) == 1
+    assert add_steps[0].name == "tier"
+    assert add_steps[0].expr == IfExpr(
+        condition=BinaryExpr(
+            op="ge", left=ColumnRefExpr(name="amount"), right=LiteralExpr(value=100)
+        ),
+        then_expr=LiteralExpr(value="High"),
+        else_expr=LiteralExpr(value="Low"),
+    )
+
+
+def _build_foreign_workbook(path: Path) -> None:
+    """Hand-built workbook with real tables and live formulas (no DataMashup)."""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws.title = "sales"
+    ws.append(["order_id", "region", "amount"])
+    for row in [(1, "East", 120.5), (2, "West", 50.25), (3, "East", 180.75)]:
+        ws.append(list(row))
+    ws["D1"] = "tier"
+    for r in (2, 3, 4):
+        ws.cell(row=r, column=4, value='=IF([@amount]>=100,"High","Low")')
+    table = Table(displayName="sales", ref="A1:D4")
+    table.tableStyleInfo = TableStyleInfo(name="TableStyleMedium9", showRowStripes=True)
+    ws.add_table(table)
+
+    summary = wb.create_sheet("Summary")
+    summary.append(["table", "measure", "value"])
+    summary.append(["sales", "total_amount", "=SUM(sales[amount])"])
+    summary.append(["sales", "east_sales", '=SUMIFS(sales[amount], sales[region], "East")'])
+    summary.append(["sales", "big_orders", '=COUNTIFS(sales[amount], ">=100")'])
+    wb.save(path)
+    wb.close()
+
+
+def test_foreign_workbook_formula_import_and_fixed_point(tmp_path: Path) -> None:
+    foreign = tmp_path / "foreign.xlsx"
+    _build_foreign_workbook(foreign)
+
+    b1 = read_excel_project(foreign)
+    assert list(b1.data_tables["sales"].columns) == ["order_id", "region", "amount"]
+    # Calculated column synthesized into a new ETL pipeline.
+    assert [p.name for p in b1.ir.etl.pipelines] == ["sales"]
+    sales_pipe = b1.ir.etl.pipelines[0]
+    assert isinstance(sales_pipe.steps[0], SourceStep)
+    assert isinstance(sales_pipe.steps[1], AddColumnStep)
+    assert sales_pipe.steps[1].name == "tier"
+    # Summary formulas imported as measures.
+    sales_table = next(t for t in b1.ir.semantic.tables if t.name == "sales")
+    assert [m.name for m in sales_table.measures] == [
+        "total_amount",
+        "east_sales",
+        "big_orders",
+    ]
+    assert b1.ir.diagnostics == ()
+
+    out = tmp_path / "out.xlsx"
+    notes: list[Diagnostic] = []
+    write_excel_project(b1, out, diagnostics=notes)
+    assert notes == []
+    b2 = read_excel_project(out)
+    assert b2.ir.semantic == b1.ir.semantic
+    assert b2.ir.etl == b1.ir.etl
+
+
+def test_unsupported_formula_diagnostics_do_not_crash_read(tmp_path: Path) -> None:
+    path = tmp_path / "bad.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws.title = "sales"
+    ws.append(["order_id", "amount", "double_amount", "lookup"])
+    ws.append([1, 10.5, None, None])
+    ws.append([2, 20.25, None, None])
+    # A1-style references (differing per row): outside the safe subset.
+    ws["C2"] = "=B2*2"
+    ws["C3"] = "=B3*2"
+    # Row-invariant but unsupported function inside a table column.
+    ws["D2"] = "=VLOOKUP([@order_id],sales,2)"
+    ws["D3"] = "=VLOOKUP([@order_id],sales,2)"
+    table = Table(displayName="sales", ref="A1:D3")
+    table.tableStyleInfo = TableStyleInfo(name="TableStyleMedium9", showRowStripes=True)
+    ws.add_table(table)
+
+    summary = wb.create_sheet("Summary")
+    summary.append(["table", "measure", "value"])
+    summary.append(["sales", "total_amount", "=SUM(sales[amount])"])
+    summary.append(["sales", "lookup", "=VLOOKUP(C2, sales, 2)"])
+    summary.append(["ghost", "phantom", "=SUM(ghost[amount])"])
+    # Stray formula outside any table and outside the Summary value column.
+    summary["E2"] = "=B2+1"
+    wb.save(path)
+    wb.close()
+
+    bundle = read_excel_project(path)
+    # The readable parts still load; unparseable formula columns stay static.
+    assert list(bundle.data_tables["sales"].columns) == [
+        "order_id",
+        "amount",
+        "double_amount",
+        "lookup",
+    ]
+    sales_table = next(t for t in bundle.ir.semantic.tables if t.name == "sales")
+    assert [m.name for m in sales_table.measures] == ["total_amount"]
+
+    codes = [d.code for d in bundle.ir.diagnostics]
+    assert "EXCEL_FORMULA_MIXED_COLUMN" in codes  # A1-style column (texts differ per row)
+    assert "EXCEL_FORMULA_UNSUPPORTED_FUNCTION" in codes  # VLOOKUP (column + Summary)
+    assert "EXCEL_FORMULA_UNKNOWN_TABLE" in codes  # ghost table
+    assert "EXCEL_FORMULA_NOT_IMPORTED" in codes  # stray Summary!E2 formula
+    for diag in bundle.ir.diagnostics:
+        assert diag.severity == "warning"
+    # Diagnostics carry the offending cell address.
+    unsupported = [
+        d for d in bundle.ir.diagnostics if d.code == "EXCEL_FORMULA_UNSUPPORTED_FUNCTION"
+    ]
+    sources = {d.span.source for d in unsupported if d.span is not None}
+    assert "Summary!C3" in sources
+    assert "sales!D2" in sources
+
+
+def test_static_fallback_diagnostic_for_unsupported_measure(tmp_path: Path) -> None:
+    bundle = _formula_bundle()
+    sales_table = next(t for t in bundle.ir.semantic.tables if t.name == "sales")
+    revised_table = TableIR(
+        name=sales_table.name,
+        source_path=sales_table.source_path,
+        columns=sales_table.columns,
+        measures=(
+            *sales_table.measures,
+            MeasureIR(
+                name="avg_unit_revenue",
+                expr=DivideExpr(
+                    numerator=AggExpr(func="sum", column=ColumnExpr(column="amount")),
+                    denominator=AggExpr(func="sum", column=ColumnExpr(column="quantity")),
+                ),
+            ),
+        ),
+    )
+    revised_semantic = SemanticIR(
+        tables=tuple(revised_table if t.name == "sales" else t for t in bundle.ir.semantic.tables)
+    )
+    revised = ProjectBundle(
+        ir=ProjectIR(name=bundle.ir.name, etl=bundle.ir.etl, semantic=revised_semantic),
+        data_tables=bundle.data_tables,
+    )
+
+    xlsx_path = tmp_path / "report.xlsx"
+    notes: list[Diagnostic] = []
+    write_excel_project(revised, xlsx_path, diagnostics=notes)
+    fallback = [d for d in notes if d.code == "EXCEL_MEASURE_STATIC_FALLBACK"]
+    assert len(fallback) == 1
+    assert "avg_unit_revenue" in fallback[0].message
+
+    wb = openpyxl.load_workbook(xlsx_path, data_only=False)
+    try:
+        summary = {
+            (row[0], row[1]): row[2] for row in wb["Summary"].iter_rows(min_row=2, values_only=True)
+        }
+    finally:
+        wb.close()
+    # DivideExpr falls back to a static precomputed value.
+    assert summary[("sales", "avg_unit_revenue")] == pytest.approx(
+        (120.5 + 50.25 + 180.75 + 0.5) / 7
+    )
+    assert summary[("sales", "total_amount")] == "=SUM(sales[amount])"
+
+    # Static fallback values are intentionally not re-imported as measures.
+    loaded = read_excel_project(xlsx_path)
+    loaded_sales = next(t for t in loaded.ir.semantic.tables if t.name == "sales")
+    assert "avg_unit_revenue" not in {m.name for m in loaded_sales.measures}
+
+
+@pytest.mark.skipif(shutil.which("soffice") is None, reason="LibreOffice not available")
+def test_libreoffice_recalculates_written_formulas(tmp_path: Path) -> None:
+    """Prove the written live formulas actually evaluate in a real spreadsheet app."""
+    bundle = _formula_bundle()
+    xlsx_path = tmp_path / "report.xlsx"
+    write_excel_project(bundle, xlsx_path)
+
+    out_dir = tmp_path / "recalc"
+    out_dir.mkdir()
+    proc = subprocess.run(
+        [
+            "soffice",
+            "--headless",
+            "--norestore",
+            "--convert-to",
+            "xlsx",
+            "--outdir",
+            str(out_dir),
+            str(xlsx_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=180,
+    )
+    assert proc.returncode == 0, proc.stderr
+    recalced = out_dir / "report.xlsx"
+    assert recalced.exists()
+
+    wb = openpyxl.load_workbook(recalced, data_only=True)
+    try:
+        summary = {
+            (row[0], row[1]): row[2] for row in wb["Summary"].iter_rows(min_row=2, values_only=True)
+        }
+        tiers = [wb["sales"].cell(row=r, column=5).value for r in range(2, 6)]
+    finally:
+        wb.close()
+
+    total = 120.5 + 50.25 + 180.75 + 0.5
+    assert summary[("sales", "total_amount")] == pytest.approx(total)
+    assert summary[("sales", "order_count")] == 3
+    assert summary[("sales", "region_count")] == 4
+    assert summary[("sales", "avg_amount")] == pytest.approx(total / 4)
+    assert summary[("sales", "east_sales")] == pytest.approx(120.5 + 180.75 + 0.5)
+    assert summary[("sales", "big_orders")] == 2
+    assert tiers == ["High", "Low", "High", "Low"]
