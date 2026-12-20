@@ -13,17 +13,24 @@ from rosettabular.ir.etl_ir import (
     CastColumnsStep,
     CastExpr,
     ColumnRefExpr,
+    ConcatStep,
     DataType,
+    DistinctStep,
+    DropColumnsStep,
     EtlExpr,
+    EtlFuncName,
     EtlIR,
     EtlPipeline,
+    FillNullStep,
     FilterRowsStep,
+    FuncCallExpr,
     GroupByStep,
     IfExpr,
     IsNullExpr,
     JoinKind,
     JoinStep,
     LiteralExpr,
+    RenameColumnsStep,
     SelectColumnsStep,
     SortStep,
     SourceStep,
@@ -81,6 +88,16 @@ _M_AGG_EMIT: dict[AggFunc, str] = {
     "n_unique": "List.Count(List.Distinct",
 }
 
+_M_SCALAR_FUNC_EMIT: dict[EtlFuncName, str] = {
+    "upper": "Text.Upper",
+    "lower": "Text.Lower",
+    "trim": "Text.Trim",
+    "concat": "Text.Combine",
+    "year": "Date.Year",
+    "month": "Date.Month",
+    "day": "Date.Day",
+}
+
 _SIMPLE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
@@ -127,6 +144,19 @@ def _emit_expr(expr: EtlExpr) -> str:
     if isinstance(expr, IsNullExpr):
         op = "<>" if expr.negated else "="
         return f"({_emit_expr(expr.expr)} {op} null)"
+    if isinstance(expr, FuncCallExpr):
+        fn = _M_SCALAR_FUNC_EMIT[expr.func]
+        if expr.func == "concat":
+            args_str = ", ".join(_emit_expr(a) for a in expr.args)
+            return f"{fn}({{{args_str}}})"
+        if len(expr.args) != 1:
+            raise EmitError(
+                make_diagnostic(
+                    "M_EMIT_FUNC_ERROR",
+                    f"Function '{expr.func}' expects 1 argument, got {len(expr.args)}",
+                )
+            )
+        return f"{fn}({_emit_expr(expr.args[0])})"
     raise EmitError(make_diagnostic("M_EMIT_EXPR_ERROR", f"Unsupported expression: {expr!r}"))
 
 
@@ -150,6 +180,10 @@ def _topo_sort_pipelines(pipelines: tuple[EtlPipeline, ...]) -> list[EtlPipeline
         for step in pipeline.steps:
             if isinstance(step, JoinStep) and step.right_pipeline in by_name:
                 visit(by_name[step.right_pipeline])
+            elif isinstance(step, ConcatStep):
+                for dep_name in step.pipelines:
+                    if dep_name in by_name:
+                        visit(by_name[dep_name])
         visiting.remove(pipeline.name)
         visited.add(pipeline.name)
         result.append(pipeline)
@@ -255,6 +289,38 @@ def _emit_pipeline_let(pipeline: EtlPipeline, indent: str = "    ") -> str:
                 for k in step.by
             )
             rhs = f"Table.Sort({prev_step}, {{{sort_parts}}})"
+            bindings.append(f"{indent}{step_name} = {rhs}")
+            prev_step = step_name
+        elif isinstance(step, RenameColumnsStep):
+            pairs = ", ".join(
+                f"{{{_escape_string(r.old_name)}, {_escape_string(r.new_name)}}}"
+                for r in step.mapping
+            )
+            rhs = f"Table.RenameColumns({prev_step}, {{{pairs}}})"
+            bindings.append(f"{indent}{step_name} = {rhs}")
+            prev_step = step_name
+        elif isinstance(step, DropColumnsStep):
+            rhs = f"Table.RemoveColumns({prev_step}, {_format_string_list(step.columns)})"
+            bindings.append(f"{indent}{step_name} = {rhs}")
+            prev_step = step_name
+        elif isinstance(step, DistinctStep):
+            if step.columns is None:
+                rhs = f"Table.Distinct({prev_step})"
+            else:
+                rhs = f"Table.Distinct({prev_step}, {_format_string_list(step.columns)})"
+            bindings.append(f"{indent}{step_name} = {rhs}")
+            prev_step = step_name
+        elif isinstance(step, FillNullStep):
+            lit_expr = _emit_expr(LiteralExpr(value=step.value))
+            rhs = (
+                f"Table.ReplaceValue({prev_step}, null, {lit_expr}, "
+                f"Replacer.ReplaceValue, {_format_string_list(step.columns)})"
+            )
+            bindings.append(f"{indent}{step_name} = {rhs}")
+            prev_step = step_name
+        elif isinstance(step, ConcatStep):
+            items = ", ".join(_format_ident(p) for p in step.pipelines)
+            rhs = f"Table.Combine({{{items}}})"
             bindings.append(f"{indent}{step_name} = {rhs}")
             prev_step = step_name
 

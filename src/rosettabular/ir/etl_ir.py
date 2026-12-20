@@ -25,6 +25,7 @@ BinaryOp = Literal[
     "or",
 ]
 UnaryOp = Literal["neg", "not"]
+EtlFuncName = Literal["upper", "lower", "trim", "concat", "year", "month", "day"]
 LiteralValue = StrictBool | int | float | str | None
 
 
@@ -110,8 +111,25 @@ class IsNullExpr(BaseModel):
     negated: bool = False
 
 
+class FuncCallExpr(BaseModel):
+    """Safe-subset scalar string or date function call."""
+
+    model_config = ConfigDict(frozen=True)
+
+    kind: Literal["func_call"] = "func_call"
+    func: EtlFuncName
+    args: tuple[EtlExpr, ...]
+
+
 EtlExpr = Annotated[
-    ColumnRefExpr | LiteralExpr | BinaryExpr | UnaryExpr | IfExpr | CastExpr | IsNullExpr,
+    ColumnRefExpr
+    | LiteralExpr
+    | BinaryExpr
+    | UnaryExpr
+    | IfExpr
+    | CastExpr
+    | IsNullExpr
+    | FuncCallExpr,
     Field(discriminator="kind"),
 ]
 
@@ -120,6 +138,7 @@ UnaryExpr.model_rebuild()
 IfExpr.model_rebuild()
 CastExpr.model_rebuild()
 IsNullExpr.model_rebuild()
+FuncCallExpr.model_rebuild()
 
 
 class ColumnCast(BaseModel):
@@ -234,6 +253,74 @@ class SortStep(BaseModel):
     by: tuple[SortKey, ...]
 
 
+class ColumnRename(BaseModel):
+    """Single column rename pair."""
+
+    model_config = ConfigDict(frozen=True)
+
+    old_name: str
+    new_name: str
+
+
+class RenameColumnsStep(BaseModel):
+    """Rename one or more columns."""
+
+    model_config = ConfigDict(frozen=True)
+
+    op: Literal["rename"] = "rename"
+    mapping: tuple[ColumnRename, ...]
+
+
+class DropColumnsStep(BaseModel):
+    """Drop one or more columns."""
+
+    model_config = ConfigDict(frozen=True)
+
+    op: Literal["drop"] = "drop"
+    columns: tuple[str, ...]
+
+
+class DistinctStep(BaseModel):
+    """Deduplicate rows globally or on a column subset."""
+
+    model_config = ConfigDict(frozen=True)
+
+    op: Literal["distinct"] = "distinct"
+    columns: tuple[str, ...] | None = None
+
+
+class FillNullStep(BaseModel):
+    """Replace null values in target columns with a constant literal."""
+
+    model_config = ConfigDict(frozen=True)
+
+    op: Literal["fill_null"] = "fill_null"
+    columns: tuple[str, ...]
+    value: LiteralValue
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, FillNullStep):
+            return NotImplemented
+        return (
+            self.op == other.op
+            and self.columns == other.columns
+            and type(self.value) is type(other.value)
+            and self.value == other.value
+        )
+
+    def __hash__(self) -> int:
+        return hash((self.op, self.columns, type(self.value), self.value))
+
+
+class ConcatStep(BaseModel):
+    """Vertically concatenate multiple named ETL pipelines."""
+
+    model_config = ConfigDict(frozen=True)
+
+    op: Literal["concat"] = "concat"
+    pipelines: tuple[str, ...]
+
+
 EtlStep = Annotated[
     SourceStep
     | SelectColumnsStep
@@ -242,7 +329,12 @@ EtlStep = Annotated[
     | AddColumnStep
     | JoinStep
     | GroupByStep
-    | SortStep,
+    | SortStep
+    | RenameColumnsStep
+    | DropColumnsStep
+    | DistinctStep
+    | FillNullStep
+    | ConcatStep,
     Field(discriminator="op"),
 ]
 

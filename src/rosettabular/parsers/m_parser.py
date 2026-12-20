@@ -15,18 +15,27 @@ from rosettabular.ir.etl_ir import (
     CastExpr,
     ColumnCast,
     ColumnRefExpr,
+    ColumnRename,
+    ConcatStep,
     DataType,
+    DistinctStep,
+    DropColumnsStep,
     EtlExpr,
+    EtlFuncName,
     EtlIR,
     EtlPipeline,
     EtlStep,
+    FillNullStep,
     FilterRowsStep,
+    FuncCallExpr,
     GroupByStep,
     IfExpr,
     IsNullExpr,
     JoinKind,
     JoinStep,
     LiteralExpr,
+    LiteralValue,
+    RenameColumnsStep,
     SelectColumnsStep,
     SortKey,
     SortStep,
@@ -72,6 +81,16 @@ _M_LIST_AGG_MAP: dict[str, AggFunc] = {
     "List.Min": "min",
     "List.Max": "max",
     "List.NonNullCount": "count",
+}
+
+_M_SCALAR_FUNC_MAP: dict[str, EtlFuncName] = {
+    "Text.Upper": "upper",
+    "Text.Lower": "lower",
+    "Text.Trim": "trim",
+    "Text.Combine": "concat",
+    "Date.Year": "year",
+    "Date.Month": "month",
+    "Date.Day": "day",
 }
 
 _KEYWORDS = frozenset(
@@ -463,6 +482,16 @@ class _MParser:
             return self._parse_group()
         if func_name == "Table.Sort":
             return self._parse_sort()
+        if func_name == "Table.RenameColumns":
+            return self._parse_rename_columns()
+        if func_name == "Table.RemoveColumns":
+            return self._parse_remove_columns()
+        if func_name == "Table.Distinct":
+            return self._parse_distinct()
+        if func_name == "Table.ReplaceValue":
+            return self._parse_replace_value()
+        if func_name == "Table.Combine":
+            return self._parse_combine()
 
         raise UnsupportedSemanticsError(
             make_diagnostic(
@@ -471,7 +500,7 @@ class _MParser:
                 source=self._source_name,
                 line=tok.line,
                 column=tok.column,
-                hint="Supported functions: Parquet/Csv/Excel source, SelectColumns, SelectRows, TransformColumnTypes, AddColumn, NestedJoin, ExpandTableColumn, Group, Sort",
+                hint="Supported functions: Parquet/Csv/Excel source, Combine, SelectColumns, RenameColumns, RemoveColumns, Distinct, ReplaceValue(null), SelectRows, TransformColumnTypes, AddColumn, NestedJoin, ExpandTableColumn, Group, Sort",
             )
         )
 
@@ -835,6 +864,106 @@ class _MParser:
         self._expect("OP", ")")
         return SortStep(op="sort", by=tuple(keys))
 
+    def _parse_rename_columns(self) -> RenameColumnsStep:
+        self._expect("IDENT", "Table.RenameColumns")
+        self._expect("OP", "(")
+        _ = self._expect_name()
+        self._expect("OP", ",")
+        self._expect("OP", "{")
+        pairs: list[ColumnRename] = []
+        if self._match("OP", "}") is None:
+            while True:
+                self._expect("OP", "{")
+                old_name = self._expect("STRING").value
+                self._expect("OP", ",")
+                new_name = self._expect("STRING").value
+                self._expect("OP", "}")
+                pairs.append(ColumnRename(old_name=old_name, new_name=new_name))
+                if self._match("OP", ",") is None:
+                    break
+            self._expect("OP", "}")
+        self._expect("OP", ")")
+        return RenameColumnsStep(op="rename", mapping=tuple(pairs))
+
+    def _parse_remove_columns(self) -> DropColumnsStep:
+        self._expect("IDENT", "Table.RemoveColumns")
+        self._expect("OP", "(")
+        _ = self._expect_name()
+        self._expect("OP", ",")
+        cols = self._parse_string_list()
+        self._expect("OP", ")")
+        return DropColumnsStep(op="drop", columns=cols)
+
+    def _parse_distinct(self) -> DistinctStep:
+        self._expect("IDENT", "Table.Distinct")
+        self._expect("OP", "(")
+        _ = self._expect_name()
+        cols: tuple[str, ...] | None = None
+        if self._match("OP", ",") is not None:
+            cols = self._parse_string_list()
+        self._expect("OP", ")")
+        return DistinctStep(op="distinct", columns=cols)
+
+    def _parse_replace_value(self) -> FillNullStep:
+        tok = self._expect("IDENT", "Table.ReplaceValue")
+        self._expect("OP", "(")
+        _ = self._expect_name()
+        self._expect("OP", ",")
+        old_expr = self._parse_expr()
+        if not (isinstance(old_expr, LiteralExpr) and old_expr.value is None):
+            raise UnsupportedSemanticsError(
+                make_diagnostic(
+                    "M_UNSUPPORTED_REPLACE_VALUE",
+                    "Table.ReplaceValue is only supported for replacing null values",
+                    source=self._source_name,
+                    line=tok.line,
+                    column=tok.column,
+                )
+            )
+        self._expect("OP", ",")
+        new_expr = self._parse_expr()
+        if not isinstance(new_expr, LiteralExpr):
+            raise UnsupportedSemanticsError(
+                make_diagnostic(
+                    "M_UNSUPPORTED_REPLACE_VALUE",
+                    "Table.ReplaceValue replacement must be a literal value",
+                    source=self._source_name,
+                    line=tok.line,
+                    column=tok.column,
+                )
+            )
+        self._expect("OP", ",")
+        replacer_tok = self._expect("IDENT")
+        if replacer_tok.value != "Replacer.ReplaceValue":
+            raise UnsupportedSemanticsError(
+                make_diagnostic(
+                    "M_UNSUPPORTED_REPLACER",
+                    f"Unsupported replacer '{replacer_tok.value}' (expected Replacer.ReplaceValue)",
+                    source=self._source_name,
+                    line=replacer_tok.line,
+                    column=replacer_tok.column,
+                )
+            )
+        self._expect("OP", ",")
+        cols = self._parse_string_list()
+        self._expect("OP", ")")
+        val: LiteralValue = new_expr.value
+        return FillNullStep(op="fill_null", columns=cols, value=val)
+
+    def _parse_combine(self) -> ConcatStep:
+        self._expect("IDENT", "Table.Combine")
+        self._expect("OP", "(")
+        self._expect("OP", "{")
+        names: list[str] = []
+        if self._match("OP", "}") is None:
+            while True:
+                names.append(self._expect_name())
+                if self._match("OP", ",") is None:
+                    break
+            self._expect("OP", "}")
+        self._expect("OP", ")")
+        return ConcatStep(op="concat", pipelines=tuple(names))
+
     def _parse_column_ref(self) -> ColumnRefExpr:
         self._expect("OP", "[")
         name_tok = self._peek()
@@ -967,6 +1096,24 @@ class _MParser:
             inner = self._parse_expr()
             self._expect("OP", ")")
             return CastExpr(kind="cast", expr=inner, data_type=_M_FROM_TYPE_MAP[func])
+        if tok.kind == "IDENT" and tok.value in _M_SCALAR_FUNC_MAP:
+            func = self._advance().value
+            mapped = _M_SCALAR_FUNC_MAP[func]
+            self._expect("OP", "(")
+            if mapped == "concat":
+                self._expect("OP", "{")
+                args: list[EtlExpr] = []
+                if self._match("OP", "}") is None:
+                    while True:
+                        args.append(self._parse_expr())
+                        if self._match("OP", ",") is None:
+                            break
+                    self._expect("OP", "}")
+                self._expect("OP", ")")
+                return FuncCallExpr(kind="func_call", func=mapped, args=tuple(args))
+            inner = self._parse_expr()
+            self._expect("OP", ")")
+            return FuncCallExpr(kind="func_call", func=mapped, args=(inner,))
         raise UnsupportedSemanticsError(
             make_diagnostic(
                 "M_UNSUPPORTED_EXPR",
