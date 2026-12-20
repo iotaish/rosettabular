@@ -37,6 +37,7 @@ from rosettabular.ir.etl_ir import (
     LiteralTableStep,
     LiteralValue,
     RenameColumnsStep,
+    ReplaceTextStep,
     SelectColumnsStep,
     SortKey,
     SortStep,
@@ -466,6 +467,34 @@ class _PolarsParser:
         if all_fill_null and fill_cols:
             return [FillNullStep(op="fill_null", columns=tuple(fill_cols), value=fill_val)]
 
+        # Recognize str.replace_all-only with_columns calls -> ReplaceTextStep.
+        replace_cols: list[str] = []
+        replace_old: str | None = None
+        replace_new: str | None = None
+        all_replace = bool(raw_exprs) and not call.keywords
+        if all_replace:
+            for raw in raw_exprs:
+                matched = self._match_replace_all(raw)
+                if matched is None:
+                    all_replace = False
+                    break
+                col_name, old_val, new_val = matched
+                if replace_old is None:
+                    replace_old, replace_new = old_val, new_val
+                elif old_val != replace_old or new_val != replace_new:
+                    all_replace = False
+                    break
+                replace_cols.append(col_name)
+        if all_replace and replace_cols and replace_old is not None and replace_new is not None:
+            return [
+                ReplaceTextStep(
+                    op="replace_text",
+                    columns=tuple(replace_cols),
+                    old=replace_old,
+                    new=replace_new,
+                )
+            ]
+
         for raw in raw_exprs:
             if (
                 isinstance(raw, ast.Call)
@@ -510,6 +539,40 @@ class _PolarsParser:
             AddColumnStep(op="add_column", name=name, expr=self._parse_expr(val))
             for name, val in items
         ]
+
+    def _match_replace_all(self, node: ast.expr) -> tuple[str, str, str] | None:
+        """Recognize ``pl.col('c').str.replace_all('old', 'new', literal=True)``."""
+        if not (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "replace_all"
+        ):
+            return None
+        if len(node.args) != 2 or len(node.keywords) != 1:
+            return None
+        literal_kw = node.keywords[0]
+        if literal_kw.arg != "literal":
+            return None
+        literal_val = literal_kw.value
+        if not (isinstance(literal_val, ast.Constant) and literal_val.value is True):
+            return None
+        str_attr = node.func.value
+        if not (isinstance(str_attr, ast.Attribute) and str_attr.attr == "str"):
+            return None
+        col_call = str_attr.value
+        if not (
+            isinstance(col_call, ast.Call)
+            and self._is_pl_attr(col_call.func, "col")
+            and len(col_call.args) == 1
+        ):
+            return None
+        try:
+            col_name = self._extract_str(col_call.args[0])
+            old_val = self._extract_str(node.args[0])
+            new_val = self._extract_str(node.args[1])
+        except ParseError:
+            return None
+        return (col_name, old_val, new_val)
 
     def _parse_join(self, call: ast.Call) -> JoinStep:
         if not call.args:

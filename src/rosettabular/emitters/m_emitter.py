@@ -32,6 +32,7 @@ from rosettabular.ir.etl_ir import (
     LiteralExpr,
     LiteralTableStep,
     RenameColumnsStep,
+    ReplaceTextStep,
     SelectColumnsStep,
     SortStep,
     SourceStep,
@@ -335,6 +336,14 @@ def _emit_pipeline_let(pipeline: EtlPipeline, indent: str = "    ") -> str:
             rhs = (
                 f"Table.ReplaceValue({prev_step}, null, {lit_expr}, "
                 f"Replacer.ReplaceValue, {_format_string_list(step.columns)})"
+            )
+            bindings.append(f"{indent}{step_name} = {rhs}")
+            prev_step = step_name
+        elif isinstance(step, ReplaceTextStep):
+            rhs = (
+                f"Table.ReplaceValue({prev_step}, {_escape_string(step.old)}, "
+                f"{_escape_string(step.new)}, Replacer.ReplaceText, "
+                f"{_format_string_list(step.columns)})"
             )
             bindings.append(f"{indent}{step_name} = {rhs}")
             prev_step = step_name

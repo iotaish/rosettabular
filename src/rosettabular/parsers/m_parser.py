@@ -41,6 +41,7 @@ from rosettabular.ir.etl_ir import (
     LiteralTableStep,
     LiteralValue,
     RenameColumnsStep,
+    ReplaceTextStep,
     SelectColumnsStep,
     SortKey,
     SortStep,
@@ -1221,51 +1222,79 @@ class _MParser:
         self._expect("OP", ")")
         return DistinctStep(op="distinct", columns=cols)
 
-    def _parse_replace_value(self) -> FillNullStep:
+    def _parse_replace_value(self) -> FillNullStep | ReplaceTextStep:
         tok = self._expect("IDENT", "Table.ReplaceValue")
         self._expect("OP", "(")
         _ = self._expect_name()
         self._expect("OP", ",")
         old_expr = self._parse_expr()
-        if not (isinstance(old_expr, LiteralExpr) and old_expr.value is None):
-            raise UnsupportedSemanticsError(
-                make_diagnostic(
-                    "M_UNSUPPORTED_REPLACE_VALUE",
-                    "Table.ReplaceValue is only supported for replacing null values",
-                    source=self._source_name,
-                    line=tok.line,
-                    column=tok.column,
-                )
-            )
         self._expect("OP", ",")
         new_expr = self._parse_expr()
-        if not isinstance(new_expr, LiteralExpr):
-            raise UnsupportedSemanticsError(
-                make_diagnostic(
-                    "M_UNSUPPORTED_REPLACE_VALUE",
-                    "Table.ReplaceValue replacement must be a literal value",
-                    source=self._source_name,
-                    line=tok.line,
-                    column=tok.column,
-                )
-            )
         self._expect("OP", ",")
         replacer_tok = self._expect("IDENT")
-        if replacer_tok.value != "Replacer.ReplaceValue":
-            raise UnsupportedSemanticsError(
-                make_diagnostic(
-                    "M_UNSUPPORTED_REPLACER",
-                    f"Unsupported replacer '{replacer_tok.value}' (expected Replacer.ReplaceValue)",
-                    source=self._source_name,
-                    line=replacer_tok.line,
-                    column=replacer_tok.column,
-                )
-            )
         self._expect("OP", ",")
         cols = self._parse_string_list()
         self._expect("OP", ")")
-        val: LiteralValue = new_expr.value
-        return FillNullStep(op="fill_null", columns=cols, value=val)
+        if replacer_tok.value == "Replacer.ReplaceValue":
+            if not (isinstance(old_expr, LiteralExpr) and old_expr.value is None):
+                raise UnsupportedSemanticsError(
+                    make_diagnostic(
+                        "M_UNSUPPORTED_REPLACE_VALUE",
+                        "Table.ReplaceValue with Replacer.ReplaceValue is only supported "
+                        "for replacing null values",
+                        source=self._source_name,
+                        line=tok.line,
+                        column=tok.column,
+                    )
+                )
+            if not isinstance(new_expr, LiteralExpr):
+                raise UnsupportedSemanticsError(
+                    make_diagnostic(
+                        "M_UNSUPPORTED_REPLACE_VALUE",
+                        "Table.ReplaceValue replacement must be a literal value",
+                        source=self._source_name,
+                        line=tok.line,
+                        column=tok.column,
+                    )
+                )
+            val: LiteralValue = new_expr.value
+            return FillNullStep(op="fill_null", columns=cols, value=val)
+        if replacer_tok.value == "Replacer.ReplaceText":
+            if not (isinstance(old_expr, LiteralExpr) and isinstance(old_expr.value, str)):
+                raise UnsupportedSemanticsError(
+                    make_diagnostic(
+                        "M_UNSUPPORTED_REPLACE_VALUE",
+                        "Table.ReplaceValue with Replacer.ReplaceText requires a string "
+                        "literal as the old value",
+                        source=self._source_name,
+                        line=tok.line,
+                        column=tok.column,
+                    )
+                )
+            if not (isinstance(new_expr, LiteralExpr) and isinstance(new_expr.value, str)):
+                raise UnsupportedSemanticsError(
+                    make_diagnostic(
+                        "M_UNSUPPORTED_REPLACE_VALUE",
+                        "Table.ReplaceValue with Replacer.ReplaceText requires a string "
+                        "literal as the new value",
+                        source=self._source_name,
+                        line=tok.line,
+                        column=tok.column,
+                    )
+                )
+            return ReplaceTextStep(
+                op="replace_text", columns=cols, old=old_expr.value, new=new_expr.value
+            )
+        raise UnsupportedSemanticsError(
+            make_diagnostic(
+                "M_UNSUPPORTED_REPLACER",
+                f"Unsupported replacer '{replacer_tok.value}' "
+                "(expected Replacer.ReplaceValue or Replacer.ReplaceText)",
+                source=self._source_name,
+                line=replacer_tok.line,
+                column=replacer_tok.column,
+            )
+        )
 
     def _parse_combine(self) -> ConcatStep:
         self._expect("IDENT", "Table.Combine")

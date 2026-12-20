@@ -22,6 +22,7 @@ from rosettabular.ir.etl_ir import (
     JoinStep,
     LiteralExpr,
     LiteralTableStep,
+    ReplaceTextStep,
     SourceStep,
 )
 from rosettabular.parsers.m_parser import parse_m
@@ -564,3 +565,85 @@ def test_m_table_from_rows_unsupported_forms() -> None:
     with pytest.raises(UnsupportedSemanticsError) as exc:
         parse_m(nested, source_name="nested.m")
     assert exc.value.diagnostic.code == "M_INVALID_EMBEDDED_TABLE"
+
+
+def test_m_replace_text_roundtrip() -> None:
+    m_source = (
+        "let\n"
+        '    Source = Table.FromRows({{"7", "January"}, {"12", "June#(lf)June"}}, {"ID", "Month"}),\n'
+        '    #"Changed Type" = Table.TransformColumnTypes(Source,{{"ID", Int64.Type}, {"Month", type text}}),\n'
+        '    #"Replaced Value" = Table.ReplaceValue(#"Changed Type","June#(lf)June","June",Replacer.ReplaceText,{"Month"})\n'
+        "in\n"
+        '    #"Replaced Value"\n'
+    )
+    ir1 = parse_m(m_source, source_name="rt.m")
+    steps = ir1.pipelines[0].steps
+    assert len(steps) == 3
+    replace = steps[2]
+    assert isinstance(replace, ReplaceTextStep)
+    assert replace.columns == ("Month",)
+    assert replace.old == "June\nJune"
+    assert replace.new == "June"
+
+    # M text roundtrip + idempotency.
+    m_code1 = emit_m(ir1)
+    assert "Replacer.ReplaceText" in m_code1
+    assert '"June#(lf)June"' in m_code1
+    ir2 = parse_m(m_code1, source_name="rt2.m")
+    assert ir2 == ir1
+    assert emit_m(ir2) == m_code1
+
+    # Polars roundtrip + execution.
+    polars_code = emit_polars(ir1)
+    ast.parse(polars_code)
+    assert ".str.replace_all(" in polars_code
+    assert "literal=True" in polars_code
+    ir3 = parse_polars(polars_code, source_name="rt.py")
+    assert ir3 == ir1
+    assert emit_polars(ir3) == polars_code
+    ns: dict[str, object] = {}
+    exec(compile(polars_code, "<rt>", "exec"), ns)
+    df = ns["main"].collect()  # type: ignore[union-attr]
+    assert df["Month"].to_list() == ["January", "June"]
+    assert df["ID"].to_list() == [7, 12]
+
+
+def test_m_replace_text_multi_column_and_errors() -> None:
+    multi = (
+        "let\n"
+        '    Source = Table.FromRows({{"a#b", "c#d"}}, {"x", "y"}),\n'
+        '    R = Table.ReplaceValue(Source, "#", "", Replacer.ReplaceText, {"x", "y"})\n'
+        "in\n"
+        "    R\n"
+    )
+    ir1 = parse_m(multi, source_name="multi.m")
+    replace = ir1.pipelines[0].steps[1]
+    assert isinstance(replace, ReplaceTextStep)
+    assert replace.columns == ("x", "y")
+    polars_code = emit_polars(ir1)
+    ir2 = parse_polars(polars_code, source_name="multi.py")
+    assert ir2 == ir1
+
+    # ReplaceText with a non-string old value is rejected.
+    bad_old = (
+        "let\n"
+        '    Source = Table.FromRows({{1}}, {"id"}),\n'
+        '    R = Table.ReplaceValue(Source, 1, 2, Replacer.ReplaceText, {"id"})\n'
+        "in\n"
+        "    R\n"
+    )
+    with pytest.raises(UnsupportedSemanticsError) as exc:
+        parse_m(bad_old, source_name="badold.m")
+    assert exc.value.diagnostic.code == "M_UNSUPPORTED_REPLACE_VALUE"
+
+    # Unknown replacer keeps the dedicated diagnostic.
+    bad_replacer = (
+        "let\n"
+        '    Source = Table.FromRows({{1}}, {"id"}),\n'
+        '    R = Table.ReplaceValue(Source, null, 0, Replacer.ReplaceAnything, {"id"})\n'
+        "in\n"
+        "    R\n"
+    )
+    with pytest.raises(UnsupportedSemanticsError) as exc:
+        parse_m(bad_replacer, source_name="badrep.m")
+    assert exc.value.diagnostic.code == "M_UNSUPPORTED_REPLACER"

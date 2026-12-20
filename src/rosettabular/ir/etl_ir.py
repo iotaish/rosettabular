@@ -358,6 +358,17 @@ class FillNullStep(BaseModel):
         return hash((self.op, self.columns, type(self.value), self.value))
 
 
+class ReplaceTextStep(BaseModel):
+    """Replace literal text occurrences in target columns."""
+
+    model_config = ConfigDict(frozen=True)
+
+    op: Literal["replace_text"] = "replace_text"
+    columns: tuple[str, ...]
+    old: str
+    new: str
+
+
 class ConcatStep(BaseModel):
     """Vertically concatenate multiple named ETL pipelines."""
 
@@ -381,6 +392,7 @@ EtlStep = Annotated[
     | DropColumnsStep
     | DistinctStep
     | FillNullStep
+    | ReplaceTextStep
     | ConcatStep,
     Field(discriminator="op"),
 ]

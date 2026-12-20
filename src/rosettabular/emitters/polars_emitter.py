@@ -27,6 +27,7 @@ from rosettabular.ir.etl_ir import (
     LiteralExpr,
     LiteralTableStep,
     RenameColumnsStep,
+    ReplaceTextStep,
     SelectColumnsStep,
     SortStep,
     SourceStep,
@@ -219,6 +220,12 @@ def _emit_pipeline(pipeline: EtlPipeline) -> str:
                 lines.append(f".unique(subset={list(step.columns)!r})")
         elif isinstance(step, FillNullStep):
             exprs = ", ".join(f"pl.col({col!r}).fill_null({step.value!r})" for col in step.columns)
+            lines.append(f".with_columns([{exprs}])")
+        elif isinstance(step, ReplaceTextStep):
+            exprs = ", ".join(
+                f"pl.col({col!r}).str.replace_all({step.old!r}, {step.new!r}, literal=True)"
+                for col in step.columns
+            )
             lines.append(f".with_columns([{exprs}])")
         else:
             raise EmitError(
