@@ -1,0 +1,51 @@
+[build-system]
+requires = ["uv_build"]
+build-backend = "uv_build"
+
+[project]
+name = "rosettabular"
+version = "0.1.0"
+description = "Bidirectional transpiler between Excel/Power BI (M, DAX, TMDL) and Parquet/Polars/Malloy (DuckDB) via a canonical IR"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "duckdb>=2.0.1",
+    "openpyxl>=3.1.5",
+    "polars>=2.2.0",
+    "pydantic>=2.14.4",
+    "typer>=0.29.5",
+    "xlsxwriter>=3.3.7",
+]
+
+[project.scripts]
+rosettabular = "rosettabular.cli:app"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I"]
+ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+plugins = ["pydantic.mypy"]
+mypy_path = "src"
+
+[tool.pyright]
+include = ["src", "tests"]
+pythonVersion = "3.12"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[dependency-groups]
+dev = [
+    "mypy>=2.5.0",
+    "pyright>=1.1.414",
+    "pytest>=9.2.0",
+    "ruff>=0.17.8",
+    "types-openpyxl>=3.1.5.20261216",
+]

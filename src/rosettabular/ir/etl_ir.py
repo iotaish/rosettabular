@@ -1,0 +1,264 @@
+"""Canonical ETL intermediate representation (M <=> Polars)."""
+
+from __future__ import annotations
+
+from typing import Annotated, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
+
+DataType = Literal["int64", "float64", "decimal", "string", "bool", "date", "datetime"]
+SourceFormat = Literal["parquet", "csv", "excel"]
+JoinKind = Literal["inner", "left", "right", "full"]
+AggFunc = Literal["sum", "mean", "count", "min", "max", "n_unique"]
+BinaryOp = Literal[
+    "add",
+    "sub",
+    "mul",
+    "div",
+    "eq",
+    "ne",
+    "lt",
+    "le",
+    "gt",
+    "ge",
+    "and",
+    "or",
+]
+UnaryOp = Literal["neg", "not"]
+LiteralValue = StrictBool | int | float | str | None
+
+
+class ColumnRefExpr(BaseModel):
+    """Reference to a column in the current ETL row."""
+
+    model_config = ConfigDict(frozen=True)
+
+    kind: Literal["column"] = "column"
+    name: str
+
+
+class LiteralExpr(BaseModel):
+    """Constant scalar literal value."""
+
+    model_config = ConfigDict(frozen=True)
+
+    kind: Literal["literal"] = "literal"
+    value: LiteralValue
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, LiteralExpr):
+            return NotImplemented
+        return (
+            self.kind == other.kind
+            and type(self.value) is type(other.value)
+            and self.value == other.value
+        )
+
+    def __hash__(self) -> int:
+        return hash((self.kind, type(self.value), self.value))
+
+
+class BinaryExpr(BaseModel):
+    """Binary arithmetic, comparison, or boolean expression."""
+
+    model_config = ConfigDict(frozen=True)
+
+    kind: Literal["binary"] = "binary"
+    op: BinaryOp
+    left: EtlExpr
+    right: EtlExpr
+
+
+class UnaryExpr(BaseModel):
+    """Unary arithmetic negation or logical not expression."""
+
+    model_config = ConfigDict(frozen=True)
+
+    kind: Literal["unary"] = "unary"
+    op: UnaryOp
+    operand: EtlExpr
+
+
+class IfExpr(BaseModel):
+    """Conditional ternary expression."""
+
+    model_config = ConfigDict(frozen=True)
+
+    kind: Literal["if"] = "if"
+    condition: EtlExpr
+    then_expr: EtlExpr
+    else_expr: EtlExpr
+
+
+class CastExpr(BaseModel):
+    """Type cast expression."""
+
+    model_config = ConfigDict(frozen=True)
+
+    kind: Literal["cast"] = "cast"
+    expr: EtlExpr
+    data_type: DataType
+
+
+class IsNullExpr(BaseModel):
+    """Null check expression (optionally negated)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    kind: Literal["is_null"] = "is_null"
+    expr: EtlExpr
+    negated: bool = False
+
+
+EtlExpr = Annotated[
+    ColumnRefExpr | LiteralExpr | BinaryExpr | UnaryExpr | IfExpr | CastExpr | IsNullExpr,
+    Field(discriminator="kind"),
+]
+
+BinaryExpr.model_rebuild()
+UnaryExpr.model_rebuild()
+IfExpr.model_rebuild()
+CastExpr.model_rebuild()
+IsNullExpr.model_rebuild()
+
+
+class ColumnCast(BaseModel):
+    """Column-to-DataType cast specification."""
+
+    model_config = ConfigDict(frozen=True)
+
+    column: str
+    data_type: DataType
+
+
+class AggregationSpec(BaseModel):
+    """Single aggregation definition inside a GroupByStep."""
+
+    model_config = ConfigDict(frozen=True)
+
+    alias: str
+    func: AggFunc
+    column: str | None = None
+
+
+class SortKey(BaseModel):
+    """Single sort key inside a SortStep."""
+
+    model_config = ConfigDict(frozen=True)
+
+    column: str
+    descending: bool = False
+
+
+class SourceStep(BaseModel):
+    """Read rows from a Parquet, CSV, or Excel file."""
+
+    model_config = ConfigDict(frozen=True)
+
+    op: Literal["source"] = "source"
+    format: SourceFormat
+    path: str
+    sheet: str | None = None
+
+
+class SelectColumnsStep(BaseModel):
+    """Project a subset of columns in order."""
+
+    model_config = ConfigDict(frozen=True)
+
+    op: Literal["select"] = "select"
+    columns: tuple[str, ...]
+
+
+class FilterRowsStep(BaseModel):
+    """Filter rows matching a boolean predicate."""
+
+    model_config = ConfigDict(frozen=True)
+
+    op: Literal["filter"] = "filter"
+    predicate: EtlExpr
+
+
+class CastColumnsStep(BaseModel):
+    """Cast one or more columns to target data types."""
+
+    model_config = ConfigDict(frozen=True)
+
+    op: Literal["cast"] = "cast"
+    casts: tuple[ColumnCast, ...]
+
+
+class AddColumnStep(BaseModel):
+    """Append or replace a computed column."""
+
+    model_config = ConfigDict(frozen=True)
+
+    op: Literal["add_column"] = "add_column"
+    name: str
+    expr: EtlExpr
+
+
+class JoinStep(BaseModel):
+    """Join with another named ETL pipeline.
+
+    ``right_columns`` lists the non-key columns expanded from ``right_pipeline``
+    (``None`` when no explicit expansion is specified).
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    op: Literal["join"] = "join"
+    right_pipeline: str
+    left_on: tuple[str, ...]
+    right_on: tuple[str, ...]
+    how: JoinKind = "left"
+    right_columns: tuple[str, ...] | None = None
+
+
+class GroupByStep(BaseModel):
+    """Group rows by key columns and compute aggregations."""
+
+    model_config = ConfigDict(frozen=True)
+
+    op: Literal["group_by"] = "group_by"
+    keys: tuple[str, ...]
+    aggregations: tuple[AggregationSpec, ...]
+
+
+class SortStep(BaseModel):
+    """Sort rows by one or more keys."""
+
+    model_config = ConfigDict(frozen=True)
+
+    op: Literal["sort"] = "sort"
+    by: tuple[SortKey, ...]
+
+
+EtlStep = Annotated[
+    SourceStep
+    | SelectColumnsStep
+    | FilterRowsStep
+    | CastColumnsStep
+    | AddColumnStep
+    | JoinStep
+    | GroupByStep
+    | SortStep,
+    Field(discriminator="op"),
+]
+
+
+class EtlPipeline(BaseModel):
+    """Named sequence of canonical ETL steps."""
+
+    model_config = ConfigDict(frozen=True)
+
+    name: str
+    steps: tuple[EtlStep, ...]
+
+
+class EtlIR(BaseModel):
+    """Collection of ETL pipelines forming the ETL layer of a ProjectIR."""
+
+    model_config = ConfigDict(frozen=True)
+
+    pipelines: tuple[EtlPipeline, ...] = ()
