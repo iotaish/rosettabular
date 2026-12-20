@@ -19,10 +19,13 @@ from rosettabular.ir.semantic_ir import (
     RelationshipIR,
     SemanticBinaryExpr,
     SemanticExpr,
+    SemanticFuncExpr,
     SemanticIfExpr,
     SemanticIR,
+    SemanticIsNullExpr,
     SemanticLiteralExpr,
     SemanticUnaryExpr,
+    SwitchExpr,
     TableIR,
 )
 
@@ -78,7 +81,7 @@ def _emit_expr(expr: SemanticExpr) -> str:
         if expr.func == "count":
             if expr.column is None:
                 return "count()"
-            return f"count() {{ where: {_format_column(expr.column)} != null }}"
+            return f"count() {{ where: {_format_column(expr.column)} is not null }}"
         if expr.column is None:
             raise EmitError(
                 make_diagnostic(
@@ -114,14 +117,33 @@ def _emit_expr(expr: SemanticExpr) -> str:
             and expr.expr.func == "count"
             and expr.expr.column is not None
         ):
-            all_filters = [f"{_format_column(expr.expr.column)} != null", *filter_parts]
+            all_filters = [f"{_format_column(expr.expr.column)} is not null", *filter_parts]
             return f"count() {{ where: {', '.join(all_filters)} }}"
         base = _emit_expr(expr.expr)
         if isinstance(
-            expr.expr, (DivideExpr, SemanticIfExpr, SemanticBinaryExpr, SemanticUnaryExpr)
+            expr.expr,
+            (
+                DivideExpr,
+                SemanticIfExpr,
+                SwitchExpr,
+                SemanticBinaryExpr,
+                SemanticUnaryExpr,
+                SemanticIsNullExpr,
+            ),
         ):
             base = f"({base})"
         return f"{base} {{ where: {', '.join(filter_parts)} }}"
+    if isinstance(expr, SemanticIsNullExpr):
+        op = "is not null" if expr.negated else "is null"
+        return f"({_emit_expr(expr.expr)} {op})"
+    if isinstance(expr, SwitchExpr):
+        clauses = " ".join(
+            f"pick {_emit_expr(c.result)} when {_emit_expr(c.condition)}" for c in expr.cases
+        )
+        return f"{clauses} else {_emit_expr(expr.default)}"
+    if isinstance(expr, SemanticFuncExpr):
+        args_str = ", ".join(_emit_expr(a) for a in expr.args)
+        return f"{expr.func}({args_str})"
     raise EmitError(make_diagnostic("MALLOY_EMIT_ERROR", f"Unsupported SemanticExpr: {expr!r}"))
 
 

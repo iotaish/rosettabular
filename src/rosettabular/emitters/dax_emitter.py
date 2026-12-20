@@ -15,9 +15,13 @@ from rosettabular.ir.semantic_ir import (
     SemanticAggFunc,
     SemanticBinaryExpr,
     SemanticExpr,
+    SemanticFuncExpr,
+    SemanticFuncName,
     SemanticIfExpr,
+    SemanticIsNullExpr,
     SemanticLiteralExpr,
     SemanticUnaryExpr,
+    SwitchExpr,
 )
 
 _DAX_AGG_EMIT: dict[SemanticAggFunc, str] = {
@@ -27,6 +31,16 @@ _DAX_AGG_EMIT: dict[SemanticAggFunc, str] = {
     "distinct_count": "DISTINCTCOUNT",
     "min": "MIN",
     "max": "MAX",
+}
+
+_DAX_FUNC_EMIT: dict[SemanticFuncName, str] = {
+    "upper": "UPPER",
+    "lower": "LOWER",
+    "trim": "TRIM",
+    "concat": "CONCATENATE",
+    "year": "YEAR",
+    "month": "MONTH",
+    "day": "DAY",
 }
 
 _DAX_OP_EMIT: dict[BinaryOp, str] = {
@@ -127,4 +141,26 @@ def emit_dax(
             for flt in expr.filters
         )
         return f"CALCULATE({base}, {flt_args})"
+    if isinstance(expr, SemanticIsNullExpr):
+        inner = emit_dax(expr.expr, table_name=table_name, in_row_context=in_row_context)
+        if expr.negated:
+            return f"NOT(ISBLANK({inner}))"
+        return f"ISBLANK({inner})"
+    if isinstance(expr, SwitchExpr):
+        parts: list[str] = ["TRUE()"]
+        for case in expr.cases:
+            parts.append(
+                emit_dax(case.condition, table_name=table_name, in_row_context=in_row_context)
+            )
+            parts.append(
+                emit_dax(case.result, table_name=table_name, in_row_context=in_row_context)
+            )
+        parts.append(emit_dax(expr.default, table_name=table_name, in_row_context=in_row_context))
+        return f"SWITCH({', '.join(parts)})"
+    if isinstance(expr, SemanticFuncExpr):
+        fn_name = _DAX_FUNC_EMIT[expr.func]
+        arg_list = ", ".join(
+            emit_dax(arg, table_name=table_name, in_row_context=in_row_context) for arg in expr.args
+        )
+        return f"{fn_name}({arg_list})"
     raise EmitError(make_diagnostic("DAX_EMIT_ERROR", f"Unsupported SemanticExpr: {expr!r}"))

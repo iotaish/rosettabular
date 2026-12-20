@@ -16,9 +16,14 @@ from rosettabular.ir.semantic_ir import (
     SemanticAggFunc,
     SemanticBinaryExpr,
     SemanticExpr,
+    SemanticFuncExpr,
+    SemanticFuncName,
     SemanticIfExpr,
+    SemanticIsNullExpr,
     SemanticLiteralExpr,
     SemanticUnaryExpr,
+    SwitchCase,
+    SwitchExpr,
 )
 
 _SIMPLE_AGGS: dict[str, SemanticAggFunc] = {
@@ -28,6 +33,16 @@ _SIMPLE_AGGS: dict[str, SemanticAggFunc] = {
     "DISTINCTCOUNT": "distinct_count",
     "MIN": "min",
     "MAX": "max",
+}
+
+_SCALAR_FUNCS: dict[str, SemanticFuncName] = {
+    "UPPER": "upper",
+    "LOWER": "lower",
+    "TRIM": "trim",
+    "CONCATENATE": "concat",
+    "YEAR": "year",
+    "MONTH": "month",
+    "DAY": "day",
 }
 
 _FORBIDDEN_FUNCTIONS: dict[str, str] = {
@@ -521,7 +536,65 @@ class _DaxParser:
         if func == "NOT":
             operand = self._parse_or()
             self._expect("OP", ")")
+            if isinstance(operand, SemanticIsNullExpr):
+                return SemanticIsNullExpr(
+                    kind="is_null", expr=operand.expr, negated=not operand.negated
+                )
             return SemanticUnaryExpr(kind="unary", op="not", operand=operand)
+
+        if func == "ISBLANK":
+            operand = self._parse_or()
+            self._expect("OP", ")")
+            return SemanticIsNullExpr(kind="is_null", expr=operand, negated=False)
+
+        if func == "SWITCH":
+            target = self._parse_or()
+            is_true_match = (
+                isinstance(target, SemanticLiteralExpr)
+                and type(target.value) is bool
+                and target.value is True
+            )
+            args: list[SemanticExpr] = []
+            while self._match_op(","):
+                args.append(self._parse_or())
+            self._expect("OP", ")")
+            if len(args) < 2:
+                raise ParseError(
+                    make_diagnostic(
+                        "DAX_INVALID_SWITCH",
+                        "SWITCH requires at least one condition/result pair",
+                        source=self._source_name,
+                        line=name_tok.line,
+                        column=name_tok.column,
+                    )
+                )
+            default_expr: SemanticExpr = SemanticLiteralExpr(kind="literal", value=None)
+            if len(args) % 2 == 1:
+                default_expr = args.pop()
+            cases: list[SwitchCase] = []
+            for idx in range(0, len(args), 2):
+                cond_expr = (
+                    args[idx]
+                    if is_true_match
+                    else SemanticBinaryExpr(kind="binary", op="eq", left=target, right=args[idx])
+                )
+                cases.append(SwitchCase(condition=cond_expr, result=args[idx + 1]))
+            if len(cases) == 1:
+                return SemanticIfExpr(
+                    kind="if",
+                    condition=cases[0].condition,
+                    then_expr=cases[0].result,
+                    else_expr=default_expr,
+                )
+            return SwitchExpr(kind="switch", cases=tuple(cases), default=default_expr)
+
+        if func in _SCALAR_FUNCS:
+            mapped_func = _SCALAR_FUNCS[func]
+            fn_args: list[SemanticExpr] = [self._parse_or()]
+            while self._match_op(","):
+                fn_args.append(self._parse_or())
+            self._expect("OP", ")")
+            return SemanticFuncExpr(kind="func_call", func=mapped_func, args=tuple(fn_args))
 
         if func == "CALCULATE":
             base_expr = self._parse_or()
