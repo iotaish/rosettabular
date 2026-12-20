@@ -11,6 +11,7 @@ requires-python = ">=3.12"
 dependencies = [
     "duckdb>=2.0.1",
     "openpyxl>=3.1.5",
+    "pbixray>=0.15.6",
     "polars>=2.2.0",
     "pydantic>=2.14.4",
     "typer>=0.29.5",
@@ -33,6 +34,10 @@ python_version = "3.12"
 strict = true
 plugins = ["pydantic.mypy"]
 mypy_path = "src"
+
+[[tool.mypy.overrides]]
+module = ["pbixray", "pbixray.*", "pandas", "pandas.*"]
+ignore_missing_imports = true
 
 [tool.pyright]
 include = ["src", "tests"]
