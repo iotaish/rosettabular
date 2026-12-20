@@ -1,0 +1,989 @@
+"""Power Query M parser converting safe-subset M queries into canonical EtlIR."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from rosettabular.ir.diagnostics import ParseError, UnsupportedSemanticsError, make_diagnostic
+from rosettabular.ir.etl_ir import (
+    AddColumnStep,
+    AggFunc,
+    AggregationSpec,
+    BinaryExpr,
+    BinaryOp,
+    CastColumnsStep,
+    CastExpr,
+    ColumnCast,
+    ColumnRefExpr,
+    DataType,
+    EtlExpr,
+    EtlIR,
+    EtlPipeline,
+    EtlStep,
+    FilterRowsStep,
+    GroupByStep,
+    IfExpr,
+    IsNullExpr,
+    JoinKind,
+    JoinStep,
+    LiteralExpr,
+    SelectColumnsStep,
+    SortKey,
+    SortStep,
+    SourceStep,
+    UnaryExpr,
+)
+
+_M_TYPE_MAP: dict[str, DataType] = {
+    "Int64.Type": "int64",
+    "type number": "float64",
+    "Currency.Type": "decimal",
+    "type text": "string",
+    "type logical": "bool",
+    "type date": "date",
+    "type datetime": "datetime",
+    "Number.Type": "float64",
+    "Text.Type": "string",
+    "Logical.Type": "bool",
+    "Date.Type": "date",
+    "DateTime.Type": "datetime",
+}
+
+_M_FROM_TYPE_MAP: dict[str, DataType] = {
+    "Int64.From": "int64",
+    "Number.From": "float64",
+    "Currency.From": "decimal",
+    "Text.From": "string",
+    "Logical.From": "bool",
+    "Date.From": "date",
+    "DateTime.From": "datetime",
+}
+
+_M_JOIN_KIND_MAP: dict[str, JoinKind] = {
+    "JoinKind.Inner": "inner",
+    "JoinKind.LeftOuter": "left",
+    "JoinKind.RightOuter": "right",
+    "JoinKind.FullOuter": "full",
+}
+
+_M_LIST_AGG_MAP: dict[str, AggFunc] = {
+    "List.Sum": "sum",
+    "List.Average": "mean",
+    "List.Min": "min",
+    "List.Max": "max",
+    "List.NonNullCount": "count",
+}
+
+_KEYWORDS = frozenset(
+    {
+        "let",
+        "in",
+        "each",
+        "if",
+        "then",
+        "else",
+        "and",
+        "or",
+        "not",
+        "true",
+        "false",
+        "null",
+        "type",
+        "section",
+        "shared",
+    }
+)
+
+
+@dataclass(frozen=True)
+class _Token:
+    kind: str  # IDENT, QIDENT, NUMBER, STRING, KEYWORD, OP, EOF
+    value: str
+    line: int
+    column: int
+
+
+def _tokenize(source: str, source_name: str) -> list[_Token]:
+    tokens: list[_Token] = []
+    i = 0
+    n = len(source)
+    line = 1
+    col = 1
+
+    while i < n:
+        ch = source[i]
+        if ch in " \t\r":
+            i += 1
+            col += 1
+            continue
+        if ch == "\n":
+            i += 1
+            line += 1
+            col = 1
+            continue
+        if ch == "/" and i + 1 < n and source[i + 1] == "/":
+            while i < n and source[i] != "\n":
+                i += 1
+                col += 1
+            continue
+        if ch == "/" and i + 1 < n and source[i + 1] == "*":
+            start_line, start_col = line, col
+            i += 2
+            col += 2
+            while i + 1 < n and not (source[i] == "*" and source[i + 1] == "/"):
+                if source[i] == "\n":
+                    line += 1
+                    col = 1
+                else:
+                    col += 1
+                i += 1
+            if i + 1 >= n:
+                raise ParseError(
+                    make_diagnostic(
+                        "M_UNTERMINATED_COMMENT",
+                        "Unterminated block comment",
+                        source=source_name,
+                        line=start_line,
+                        column=start_col,
+                    )
+                )
+            i += 2
+            col += 2
+            continue
+        if ch == "#" and i + 1 < n and source[i + 1] == '"':
+            start_line, start_col = line, col
+            i += 2
+            col += 2
+            chars: list[str] = []
+            while i < n:
+                c = source[i]
+                if c == '"':
+                    if i + 1 < n and source[i + 1] == '"':
+                        chars.append('"')
+                        i += 2
+                        col += 2
+                        continue
+                    i += 1
+                    col += 1
+                    tokens.append(_Token("QIDENT", "".join(chars), start_line, start_col))
+                    break
+                if c == "\n":
+                    line += 1
+                    col = 1
+                else:
+                    col += 1
+                chars.append(c)
+                i += 1
+            else:
+                raise ParseError(
+                    make_diagnostic(
+                        "M_UNTERMINATED_IDENT",
+                        "Unterminated quoted identifier",
+                        source=source_name,
+                        line=start_line,
+                        column=start_col,
+                    )
+                )
+            continue
+        if ch == '"':
+            start_line, start_col = line, col
+            i += 1
+            col += 1
+            chars = []
+            while i < n:
+                c = source[i]
+                if c == '"':
+                    if i + 1 < n and source[i + 1] == '"':
+                        chars.append('"')
+                        i += 2
+                        col += 2
+                        continue
+                    i += 1
+                    col += 1
+                    tokens.append(_Token("STRING", "".join(chars), start_line, start_col))
+                    break
+                if c == "\n":
+                    line += 1
+                    col = 1
+                else:
+                    col += 1
+                chars.append(c)
+                i += 1
+            else:
+                raise ParseError(
+                    make_diagnostic(
+                        "M_UNTERMINATED_STRING",
+                        "Unterminated string literal",
+                        source=source_name,
+                        line=start_line,
+                        column=start_col,
+                    )
+                )
+            continue
+        if ch.isdigit():
+            start_line, start_col = line, col
+            start = i
+            while i < n and source[i].isdigit():
+                i += 1
+                col += 1
+            if i < n and source[i] == "." and i + 1 < n and source[i + 1].isdigit():
+                i += 1
+                col += 1
+                while i < n and source[i].isdigit():
+                    i += 1
+                    col += 1
+            tokens.append(_Token("NUMBER", source[start:i], start_line, start_col))
+            continue
+        if ch.isalpha() or ch == "_":
+            start_line, start_col = line, col
+            start = i
+            while i < n and (source[i].isalnum() or source[i] in "_."):
+                # Stop before a trailing dot not followed by an identifier character.
+                if source[i] == "." and (
+                    i + 1 >= n or not (source[i + 1].isalpha() or source[i + 1] == "_")
+                ):
+                    break
+                i += 1
+                col += 1
+            word = source[start:i]
+            kind = "KEYWORD" if word in _KEYWORDS else "IDENT"
+            tokens.append(_Token(kind, word, start_line, start_col))
+            continue
+        two = source[i : i + 2]
+        if two in {"<>", "<=", ">="}:
+            tokens.append(_Token("OP", two, line, col))
+            i += 2
+            col += 2
+            continue
+        if ch in "(){}[],;=+-*/<>":
+            tokens.append(_Token("OP", ch, line, col))
+            i += 1
+            col += 1
+            continue
+        raise ParseError(
+            make_diagnostic(
+                "M_UNEXPECTED_CHAR",
+                f"Unexpected character {ch!r}",
+                source=source_name,
+                line=line,
+                column=col,
+            )
+        )
+
+    tokens.append(_Token("EOF", "", line, col))
+    return tokens
+
+
+class _MParser:
+    def __init__(self, tokens: list[_Token], source_name: str) -> None:
+        self._tokens = tokens
+        self._pos = 0
+        self._source_name = source_name
+
+    def _peek(self, offset: int = 0) -> _Token:
+        idx = self._pos + offset
+        if idx >= len(self._tokens):
+            return self._tokens[-1]
+        return self._tokens[idx]
+
+    def _advance(self) -> _Token:
+        tok = self._peek()
+        if self._pos < len(self._tokens) - 1:
+            self._pos += 1
+        return tok
+
+    def _expect(self, kind: str, value: str | None = None) -> _Token:
+        tok = self._peek()
+        if tok.kind != kind or (value is not None and tok.value != value):
+            expected = f"{value!r}" if value is not None else kind
+            raise ParseError(
+                make_diagnostic(
+                    "M_SYNTAX_ERROR",
+                    f"Expected {expected}, got {tok.value!r} ({tok.kind})",
+                    source=self._source_name,
+                    line=tok.line,
+                    column=tok.column,
+                )
+            )
+        return self._advance()
+
+    def _match(self, kind: str, value: str | None = None) -> _Token | None:
+        tok = self._peek()
+        if tok.kind == kind and (value is None or tok.value == value):
+            return self._advance()
+        return None
+
+    def parse_document(self, default_pipeline: str) -> EtlIR:
+        if self._match("KEYWORD", "section") is not None:
+            self._expect_name()
+            self._expect("OP", ";")
+            pipelines: list[EtlPipeline] = []
+            while self._peek().kind != "EOF":
+                self._expect("KEYWORD", "shared")
+                name = self._expect_name()
+                self._expect("OP", "=")
+                steps = self._parse_let_block()
+                self._expect("OP", ";")
+                pipelines.append(EtlPipeline(name=name, steps=steps))
+            if not pipelines:
+                raise ParseError(
+                    make_diagnostic(
+                        "M_EMPTY_SECTION",
+                        "Section contains no shared queries",
+                        source=self._source_name,
+                        line=self._peek().line,
+                        column=self._peek().column,
+                    )
+                )
+            return EtlIR(pipelines=tuple(pipelines))
+
+        steps = self._parse_let_block()
+        if self._peek().kind != "EOF":
+            tok = self._peek()
+            raise ParseError(
+                make_diagnostic(
+                    "M_TRAILING_TOKENS",
+                    f"Unexpected trailing token {tok.value!r}",
+                    source=self._source_name,
+                    line=tok.line,
+                    column=tok.column,
+                )
+            )
+        return EtlIR(pipelines=(EtlPipeline(name=default_pipeline, steps=steps),))
+
+    def _expect_name(self) -> str:
+        tok = self._peek()
+        if tok.kind in {"IDENT", "QIDENT"}:
+            return self._advance().value
+        raise ParseError(
+            make_diagnostic(
+                "M_SYNTAX_ERROR",
+                f"Expected identifier, got {tok.value!r}",
+                source=self._source_name,
+                line=tok.line,
+                column=tok.column,
+            )
+        )
+
+    def _parse_let_block(self) -> tuple[EtlStep, ...]:
+        self._expect("KEYWORD", "let")
+        steps_by_name: dict[str, EtlStep] = {}
+        ordered_names: list[str] = []
+        pending_joins: dict[str, tuple[str, JoinStep, _Token]] = {}
+        step_alias_of: dict[str, str] = {}
+
+        while True:
+            name_tok = self._peek()
+            if name_tok.kind not in {"IDENT", "QIDENT"}:
+                raise ParseError(
+                    make_diagnostic(
+                        "M_SYNTAX_ERROR",
+                        f"Expected step name in let block, got {name_tok.value!r}",
+                        source=self._source_name,
+                        line=name_tok.line,
+                        column=name_tok.column,
+                    )
+                )
+            step_name = self._advance().value
+            self._expect("OP", "=")
+            parsed = self._parse_step_rhs(steps_by_name, pending_joins, step_alias_of)
+            if isinstance(parsed, tuple):
+                join_col, join_step, join_tok = parsed
+                pending_joins[step_name] = (join_col, join_step, join_tok)
+                steps_by_name[step_name] = join_step
+                ordered_names.append(step_name)
+                step_alias_of[step_name] = step_name
+            else:
+                steps_by_name[step_name] = parsed
+                ordered_names.append(step_name)
+                step_alias_of[step_name] = step_name
+            if self._match("OP", ",") is None:
+                break
+
+        self._expect("KEYWORD", "in")
+        result_name = self._expect_name()
+        if result_name not in steps_by_name:
+            tok = self._peek()
+            raise ParseError(
+                make_diagnostic(
+                    "M_UNKNOWN_STEP",
+                    f"Result step '{result_name}' is not defined in let block",
+                    source=self._source_name,
+                    line=tok.line,
+                    column=tok.column,
+                )
+            )
+        final_steps: list[EtlStep] = []
+        for sname in ordered_names:
+            if sname in steps_by_name:
+                step = steps_by_name[sname]
+                final_steps.append(step)
+        return tuple(final_steps)
+
+    def _parse_step_rhs(
+        self,
+        steps_by_name: dict[str, EtlStep],
+        pending_joins: dict[str, tuple[str, JoinStep, _Token]],
+        step_alias_of: dict[str, str],
+    ) -> EtlStep | tuple[str, JoinStep, _Token]:
+        tok = self._peek()
+        if tok.kind != "IDENT":
+            raise UnsupportedSemanticsError(
+                make_diagnostic(
+                    "M_UNSUPPORTED_STEP",
+                    f"Unsupported step expression starting with {tok.value!r}",
+                    source=self._source_name,
+                    line=tok.line,
+                    column=tok.column,
+                )
+            )
+        func_name = tok.value
+
+        if func_name == "Parquet.Document":
+            return self._parse_parquet_source()
+        if func_name == "Csv.Document":
+            return self._parse_csv_source()
+        if func_name == "Excel.Workbook":
+            return self._parse_excel_source()
+        if func_name == "Table.PromoteHeaders":
+            return self._parse_promote_headers()
+        if func_name == "Table.SelectColumns":
+            return self._parse_select_columns()
+        if func_name == "Table.SelectRows":
+            return self._parse_select_rows()
+        if func_name == "Table.TransformColumnTypes":
+            return self._parse_transform_types()
+        if func_name == "Table.AddColumn":
+            return self._parse_add_column()
+        if func_name == "Table.NestedJoin":
+            return self._parse_nested_join()
+        if func_name == "Table.ExpandTableColumn":
+            return self._parse_expand_table_column(steps_by_name, pending_joins, step_alias_of)
+        if func_name == "Table.Group":
+            return self._parse_group()
+        if func_name == "Table.Sort":
+            return self._parse_sort()
+
+        raise UnsupportedSemanticsError(
+            make_diagnostic(
+                "M_UNSUPPORTED_FUNCTION",
+                f"Unsupported Power Query M function '{func_name}'",
+                source=self._source_name,
+                line=tok.line,
+                column=tok.column,
+                hint="Supported functions: Parquet/Csv/Excel source, SelectColumns, SelectRows, TransformColumnTypes, AddColumn, NestedJoin, ExpandTableColumn, Group, Sort",
+            )
+        )
+
+    def _parse_file_contents(self) -> str:
+        tok = self._expect("IDENT", "File.Contents")
+        self._expect("OP", "(")
+        path_tok = self._expect("STRING")
+        self._expect("OP", ")")
+        _ = tok
+        return path_tok.value
+
+    def _parse_parquet_source(self) -> SourceStep:
+        self._expect("IDENT", "Parquet.Document")
+        self._expect("OP", "(")
+        path = self._parse_file_contents()
+        self._expect("OP", ")")
+        return SourceStep(op="source", format="parquet", path=path)
+
+    def _parse_csv_source(self) -> SourceStep:
+        self._expect("IDENT", "Csv.Document")
+        self._expect("OP", "(")
+        path = self._parse_file_contents()
+        if self._match("OP", ",") is not None:
+            self._skip_balanced_arg()
+        self._expect("OP", ")")
+        return SourceStep(op="source", format="csv", path=path)
+
+    def _parse_excel_source(self) -> SourceStep:
+        self._expect("IDENT", "Excel.Workbook")
+        self._expect("OP", "(")
+        path = self._parse_file_contents()
+        while self._match("OP", ",") is not None:
+            self._skip_balanced_arg()
+        self._expect("OP", ")")
+        sheet: str | None = None
+        if self._match("OP", "{") is not None:
+            self._expect("OP", "[")
+            while True:
+                key = self._expect("IDENT").value
+                self._expect("OP", "=")
+                val_tok = self._expect("STRING")
+                if key == "Item":
+                    sheet = val_tok.value
+                if self._match("OP", ",") is None:
+                    break
+            self._expect("OP", "]")
+            self._expect("OP", "}")
+            if self._match("OP", "[") is not None:
+                self._expect("IDENT", "Data")
+                self._expect("OP", "]")
+        return SourceStep(op="source", format="excel", path=path, sheet=sheet)
+
+    def _parse_promote_headers(self) -> SourceStep:
+        self._expect("IDENT", "Table.PromoteHeaders")
+        self._expect("OP", "(")
+        inner = self._peek()
+        if inner.kind == "IDENT" and inner.value == "Csv.Document":
+            source = self._parse_csv_source()
+        elif inner.kind == "IDENT" and inner.value == "Excel.Workbook":
+            source = self._parse_excel_source()
+        else:
+            raise UnsupportedSemanticsError(
+                make_diagnostic(
+                    "M_UNSUPPORTED_PROMOTE_HEADERS",
+                    f"Table.PromoteHeaders is only supported directly wrapping Csv.Document or Excel.Workbook, got {inner.value!r}",
+                    source=self._source_name,
+                    line=inner.line,
+                    column=inner.column,
+                )
+            )
+        if self._match("OP", ",") is not None:
+            self._skip_balanced_arg()
+        self._expect("OP", ")")
+        return source
+
+    def _skip_balanced_arg(self) -> None:
+        depth = 0
+        while True:
+            tok = self._peek()
+            if tok.kind == "EOF":
+                break
+            if depth == 0 and tok.kind == "OP" and tok.value in {",", ")"}:
+                break
+            if tok.kind == "OP" and tok.value in {"(", "[", "{"}:
+                depth += 1
+            elif tok.kind == "OP" and tok.value in {")", "]", "}"}:
+                depth -= 1
+            self._advance()
+
+    def _parse_string_list(self) -> tuple[str, ...]:
+        self._expect("OP", "{")
+        items: list[str] = []
+        if self._match("OP", "}") is not None:
+            return ()
+        while True:
+            items.append(self._expect("STRING").value)
+            if self._match("OP", ",") is None:
+                break
+        self._expect("OP", "}")
+        return tuple(items)
+
+    def _parse_select_columns(self) -> SelectColumnsStep:
+        self._expect("IDENT", "Table.SelectColumns")
+        self._expect("OP", "(")
+        _ = self._expect_name()
+        self._expect("OP", ",")
+        cols = self._parse_string_list()
+        self._expect("OP", ")")
+        return SelectColumnsStep(op="select", columns=cols)
+
+    def _parse_select_rows(self) -> FilterRowsStep:
+        self._expect("IDENT", "Table.SelectRows")
+        self._expect("OP", "(")
+        _ = self._expect_name()
+        self._expect("OP", ",")
+        self._expect("KEYWORD", "each")
+        pred = self._parse_expr()
+        self._expect("OP", ")")
+        return FilterRowsStep(op="filter", predicate=pred)
+
+    def _parse_m_type(self) -> DataType:
+        start = self._peek()
+        if start.kind == "KEYWORD" and start.value == "type":
+            self._advance()
+            kind_tok = self._expect("IDENT")
+            key = f"type {kind_tok.value}"
+        else:
+            key = self._expect("IDENT").value
+        if key not in _M_TYPE_MAP:
+            raise UnsupportedSemanticsError(
+                make_diagnostic(
+                    "M_UNSUPPORTED_TYPE",
+                    f"Unsupported Power Query M type '{key}'",
+                    source=self._source_name,
+                    line=start.line,
+                    column=start.column,
+                )
+            )
+        return _M_TYPE_MAP[key]
+
+    def _parse_transform_types(self) -> CastColumnsStep:
+        self._expect("IDENT", "Table.TransformColumnTypes")
+        self._expect("OP", "(")
+        _ = self._expect_name()
+        self._expect("OP", ",")
+        self._expect("OP", "{")
+        casts: list[ColumnCast] = []
+        if self._match("OP", "}") is None:
+            while True:
+                self._expect("OP", "{")
+                col_name = self._expect("STRING").value
+                self._expect("OP", ",")
+                dtype = self._parse_m_type()
+                self._expect("OP", "}")
+                casts.append(ColumnCast(column=col_name, data_type=dtype))
+                if self._match("OP", ",") is None:
+                    break
+            self._expect("OP", "}")
+        self._expect("OP", ")")
+        return CastColumnsStep(op="cast", casts=tuple(casts))
+
+    def _parse_add_column(self) -> AddColumnStep:
+        self._expect("IDENT", "Table.AddColumn")
+        self._expect("OP", "(")
+        _ = self._expect_name()
+        self._expect("OP", ",")
+        col_name = self._expect("STRING").value
+        self._expect("OP", ",")
+        self._expect("KEYWORD", "each")
+        expr = self._parse_expr()
+        if self._match("OP", ",") is not None:
+            _ = self._parse_m_type()
+        self._expect("OP", ")")
+        return AddColumnStep(op="add_column", name=col_name, expr=expr)
+
+    def _parse_nested_join(self) -> tuple[str, JoinStep, _Token]:
+        tok = self._expect("IDENT", "Table.NestedJoin")
+        self._expect("OP", "(")
+        _ = self._expect_name()
+        self._expect("OP", ",")
+        left_on = self._parse_string_list()
+        self._expect("OP", ",")
+        right_pipeline = self._expect_name()
+        self._expect("OP", ",")
+        right_on = self._parse_string_list()
+        self._expect("OP", ",")
+        new_col = self._expect("STRING").value
+        how: JoinKind = "left"
+        if self._match("OP", ",") is not None:
+            jk_tok = self._expect("IDENT")
+            if jk_tok.value not in _M_JOIN_KIND_MAP:
+                raise UnsupportedSemanticsError(
+                    make_diagnostic(
+                        "M_UNSUPPORTED_JOIN_KIND",
+                        f"Unsupported join kind '{jk_tok.value}'",
+                        source=self._source_name,
+                        line=jk_tok.line,
+                        column=jk_tok.column,
+                    )
+                )
+            how = _M_JOIN_KIND_MAP[jk_tok.value]
+        self._expect("OP", ")")
+        join_step = JoinStep(
+            op="join",
+            right_pipeline=right_pipeline,
+            left_on=left_on,
+            right_on=right_on,
+            how=how,
+            right_columns=None,
+        )
+        return (new_col, join_step, tok)
+
+    def _parse_expand_table_column(
+        self,
+        steps_by_name: dict[str, EtlStep],
+        pending_joins: dict[str, tuple[str, JoinStep, _Token]],
+        step_alias_of: dict[str, str],
+    ) -> JoinStep:
+        tok = self._expect("IDENT", "Table.ExpandTableColumn")
+        self._expect("OP", "(")
+        prev_name = self._expect_name()
+        self._expect("OP", ",")
+        nested_col = self._expect("STRING").value
+        self._expect("OP", ",")
+        col_names = self._parse_string_list()
+        if self._match("OP", ",") is not None:
+            new_names = self._parse_string_list()
+            if new_names != col_names:
+                raise UnsupportedSemanticsError(
+                    make_diagnostic(
+                        "M_UNSUPPORTED_EXPAND_RENAME",
+                        "Renaming columns inside Table.ExpandTableColumn is outside the safe subset",
+                        source=self._source_name,
+                        line=tok.line,
+                        column=tok.column,
+                    )
+                )
+        self._expect("OP", ")")
+        if prev_name not in pending_joins:
+            raise UnsupportedSemanticsError(
+                make_diagnostic(
+                    "M_ORPHAN_EXPAND",
+                    f"Table.ExpandTableColumn must immediately follow Table.NestedJoin (got '{prev_name}')",
+                    source=self._source_name,
+                    line=tok.line,
+                    column=tok.column,
+                )
+            )
+        expected_col, join_step, _ = pending_joins.pop(prev_name)
+        if nested_col != expected_col:
+            raise UnsupportedSemanticsError(
+                make_diagnostic(
+                    "M_EXPAND_COLUMN_MISMATCH",
+                    f"Expected to expand nested column '{expected_col}', got '{nested_col}'",
+                    source=self._source_name,
+                    line=tok.line,
+                    column=tok.column,
+                )
+            )
+        # Replace the preceding NestedJoin step with the merged JoinStep.
+        steps_by_name.pop(prev_name, None)
+        _ = step_alias_of
+        return JoinStep(
+            op="join",
+            right_pipeline=join_step.right_pipeline,
+            left_on=join_step.left_on,
+            right_on=join_step.right_on,
+            how=join_step.how,
+            right_columns=col_names,
+        )
+
+    def _parse_group(self) -> GroupByStep:
+        self._expect("IDENT", "Table.Group")
+        self._expect("OP", "(")
+        _ = self._expect_name()
+        self._expect("OP", ",")
+        keys = self._parse_string_list()
+        self._expect("OP", ",")
+        self._expect("OP", "{")
+        aggs: list[AggregationSpec] = []
+        if self._match("OP", "}") is None:
+            while True:
+                self._expect("OP", "{")
+                alias = self._expect("STRING").value
+                self._expect("OP", ",")
+                self._expect("KEYWORD", "each")
+                agg = self._parse_agg_expr(alias)
+                if self._match("OP", ",") is not None:
+                    _ = self._parse_m_type()
+                self._expect("OP", "}")
+                aggs.append(agg)
+                if self._match("OP", ",") is None:
+                    break
+            self._expect("OP", "}")
+        self._expect("OP", ")")
+        return GroupByStep(op="group_by", keys=keys, aggregations=tuple(aggs))
+
+    def _parse_agg_expr(self, alias: str) -> AggregationSpec:
+        tok = self._expect("IDENT")
+        if tok.value == "Table.RowCount":
+            self._expect("OP", "(")
+            self._expect("IDENT", "_")
+            self._expect("OP", ")")
+            return AggregationSpec(alias=alias, func="count", column=None)
+        if tok.value == "List.Count":
+            self._expect("OP", "(")
+            inner = self._expect("IDENT", "List.Distinct")
+            _ = inner
+            self._expect("OP", "(")
+            col_name = self._parse_column_ref().name
+            self._expect("OP", ")")
+            self._expect("OP", ")")
+            return AggregationSpec(alias=alias, func="n_unique", column=col_name)
+        if tok.value in _M_LIST_AGG_MAP:
+            self._expect("OP", "(")
+            col_name = self._parse_column_ref().name
+            self._expect("OP", ")")
+            return AggregationSpec(alias=alias, func=_M_LIST_AGG_MAP[tok.value], column=col_name)
+        raise UnsupportedSemanticsError(
+            make_diagnostic(
+                "M_UNSUPPORTED_AGG",
+                f"Unsupported aggregation function '{tok.value}' in Table.Group",
+                source=self._source_name,
+                line=tok.line,
+                column=tok.column,
+            )
+        )
+
+    def _parse_sort(self) -> SortStep:
+        self._expect("IDENT", "Table.Sort")
+        self._expect("OP", "(")
+        _ = self._expect_name()
+        self._expect("OP", ",")
+        self._expect("OP", "{")
+        keys: list[SortKey] = []
+        if self._match("OP", "}") is None:
+            while True:
+                self._expect("OP", "{")
+                col = self._expect("STRING").value
+                self._expect("OP", ",")
+                order_tok = self._expect("IDENT")
+                if order_tok.value == "Order.Ascending":
+                    descending = False
+                elif order_tok.value == "Order.Descending":
+                    descending = True
+                else:
+                    raise UnsupportedSemanticsError(
+                        make_diagnostic(
+                            "M_UNSUPPORTED_SORT_ORDER",
+                            f"Unsupported sort order '{order_tok.value}'",
+                            source=self._source_name,
+                            line=order_tok.line,
+                            column=order_tok.column,
+                        )
+                    )
+                self._expect("OP", "}")
+                keys.append(SortKey(column=col, descending=descending))
+                if self._match("OP", ",") is None:
+                    break
+            self._expect("OP", "}")
+        self._expect("OP", ")")
+        return SortStep(op="sort", by=tuple(keys))
+
+    def _parse_column_ref(self) -> ColumnRefExpr:
+        self._expect("OP", "[")
+        name_tok = self._peek()
+        if name_tok.kind in {"IDENT", "QIDENT", "KEYWORD"}:
+            name = self._advance().value
+        else:
+            raise ParseError(
+                make_diagnostic(
+                    "M_SYNTAX_ERROR",
+                    f"Expected column name inside [...], got {name_tok.value!r}",
+                    source=self._source_name,
+                    line=name_tok.line,
+                    column=name_tok.column,
+                )
+            )
+        self._expect("OP", "]")
+        return ColumnRefExpr(kind="column", name=name)
+
+    def _parse_expr(self) -> EtlExpr:
+        if self._match("KEYWORD", "if") is not None:
+            cond = self._parse_or()
+            self._expect("KEYWORD", "then")
+            then_expr = self._parse_expr()
+            self._expect("KEYWORD", "else")
+            else_expr = self._parse_expr()
+            return IfExpr(kind="if", condition=cond, then_expr=then_expr, else_expr=else_expr)
+        return self._parse_or()
+
+    def _parse_or(self) -> EtlExpr:
+        left = self._parse_and()
+        while self._match("KEYWORD", "or") is not None:
+            right = self._parse_and()
+            left = BinaryExpr(kind="binary", op="or", left=left, right=right)
+        return left
+
+    def _parse_and(self) -> EtlExpr:
+        left = self._parse_not()
+        while self._match("KEYWORD", "and") is not None:
+            right = self._parse_not()
+            left = BinaryExpr(kind="binary", op="and", left=left, right=right)
+        return left
+
+    def _parse_not(self) -> EtlExpr:
+        if self._match("KEYWORD", "not") is not None:
+            return UnaryExpr(kind="unary", op="not", operand=self._parse_not())
+        return self._parse_comparison()
+
+    def _parse_comparison(self) -> EtlExpr:
+        left = self._parse_additive()
+        tok = self._peek()
+        op_map: dict[str, BinaryOp] = {
+            "=": "eq",
+            "<>": "ne",
+            "<": "lt",
+            "<=": "le",
+            ">": "gt",
+            ">=": "ge",
+        }
+        if tok.kind == "OP" and tok.value in op_map:
+            self._advance()
+            right = self._parse_additive()
+            op = op_map[tok.value]
+            if op in {"eq", "ne"} and isinstance(right, LiteralExpr) and right.value is None:
+                return IsNullExpr(kind="is_null", expr=left, negated=(op == "ne"))
+            if op in {"eq", "ne"} and isinstance(left, LiteralExpr) and left.value is None:
+                return IsNullExpr(kind="is_null", expr=right, negated=(op == "ne"))
+            return BinaryExpr(kind="binary", op=op, left=left, right=right)
+        return left
+
+    def _parse_additive(self) -> EtlExpr:
+        left = self._parse_multiplicative()
+        while True:
+            tok = self._peek()
+            if tok.kind == "OP" and tok.value in {"+", "-"}:
+                self._advance()
+                right = self._parse_multiplicative()
+                op: BinaryOp = "add" if tok.value == "+" else "sub"
+                left = BinaryExpr(kind="binary", op=op, left=left, right=right)
+            else:
+                break
+        return left
+
+    def _parse_multiplicative(self) -> EtlExpr:
+        left = self._parse_unary()
+        while True:
+            tok = self._peek()
+            if tok.kind == "OP" and tok.value in {"*", "/"}:
+                self._advance()
+                right = self._parse_unary()
+                op: BinaryOp = "mul" if tok.value == "*" else "div"
+                left = BinaryExpr(kind="binary", op=op, left=left, right=right)
+            else:
+                break
+        return left
+
+    def _parse_unary(self) -> EtlExpr:
+        if self._match("OP", "-") is not None:
+            return UnaryExpr(kind="unary", op="neg", operand=self._parse_unary())
+        return self._parse_primary()
+
+    def _parse_primary(self) -> EtlExpr:
+        tok = self._peek()
+        if tok.kind == "OP" and tok.value == "(":
+            self._advance()
+            expr = self._parse_expr()
+            self._expect("OP", ")")
+            return expr
+        if tok.kind == "OP" and tok.value == "[":
+            return self._parse_column_ref()
+        if tok.kind == "NUMBER":
+            self._advance()
+            if "." in tok.value:
+                return LiteralExpr(kind="literal", value=float(tok.value))
+            return LiteralExpr(kind="literal", value=int(tok.value))
+        if tok.kind == "STRING":
+            self._advance()
+            return LiteralExpr(kind="literal", value=tok.value)
+        if tok.kind == "KEYWORD" and tok.value == "true":
+            self._advance()
+            return LiteralExpr(kind="literal", value=True)
+        if tok.kind == "KEYWORD" and tok.value == "false":
+            self._advance()
+            return LiteralExpr(kind="literal", value=False)
+        if tok.kind == "KEYWORD" and tok.value == "null":
+            self._advance()
+            return LiteralExpr(kind="literal", value=None)
+        if tok.kind == "IDENT" and tok.value in _M_FROM_TYPE_MAP:
+            func = self._advance().value
+            self._expect("OP", "(")
+            inner = self._parse_expr()
+            self._expect("OP", ")")
+            return CastExpr(kind="cast", expr=inner, data_type=_M_FROM_TYPE_MAP[func])
+        raise UnsupportedSemanticsError(
+            make_diagnostic(
+                "M_UNSUPPORTED_EXPR",
+                f"Unsupported expression token {tok.value!r}",
+                source=self._source_name,
+                line=tok.line,
+                column=tok.column,
+            )
+        )
+
+
+def parse_m(
+    source: str,
+    *,
+    pipeline_name: str = "main",
+    source_name: str = "<m>",
+) -> EtlIR:
+    """Parse a safe-subset Power Query M script into canonical EtlIR."""
+    tokens = _tokenize(source, source_name)
+    return _MParser(tokens, source_name).parse_document(pipeline_name)
