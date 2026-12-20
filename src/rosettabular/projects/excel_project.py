@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import re
 import tempfile
+import warnings
 import zipfile
 from dataclasses import dataclass
 from decimal import Decimal
@@ -14,8 +15,15 @@ import duckdb
 import openpyxl
 import polars as pl
 from openpyxl.utils import get_column_letter, range_boundaries
+from openpyxl.worksheet.table import Table, TableStyleInfo
 
-from rosettabular.emitters import compile_malloy, emit_m, emit_malloy
+from rosettabular.emitters import (
+    compile_malloy,
+    emit_excel_aggregate_formula,
+    emit_excel_row_formula,
+    emit_m,
+    emit_malloy,
+)
 from rosettabular.ir import (
     AddColumnStep,
     DataType,
@@ -37,6 +45,7 @@ from rosettabular.parsers import (
     parse_excel_row_formula,
     parse_m,
 )
+from rosettabular.parsers.excel_formula_parser import EXCEL_TABLE_NAME_RE
 from rosettabular.projects.bundle import (
     ProjectBundle,
     ensure_bundle_layers,
@@ -423,6 +432,28 @@ def _attach_summary_measures(
     )
 
 
+def _recover_anonymous_pipeline_name(etl_ir: EtlIR, data_tables: dict[str, pl.DataFrame]) -> EtlIR:
+    """Recover the pipeline name of an anonymous single-let DataMashup query.
+
+    ``emit_m`` renders a single pipeline as an anonymous ``let`` (no ``shared``
+    name), which ``parse_m`` reads back as ``main``. When the query's source path
+    clearly points at one of the workbook's data tables, restore that table name
+    so single-table workbooks round-trip structurally.
+    """
+    if len(etl_ir.pipelines) != 1:
+        return etl_ir
+    pipe = etl_ir.pipelines[0]
+    if pipe.name != "main":
+        return etl_ir
+    source_steps = [s for s in pipe.steps if isinstance(s, SourceStep)]
+    if len(source_steps) != 1:
+        return etl_ir
+    stem = Path(source_steps[0].path).stem
+    if stem in data_tables:
+        return EtlIR(pipelines=(EtlPipeline(name=stem, steps=pipe.steps),))
+    return etl_ir
+
+
 def read_excel_project(xlsx_path: Path | str) -> ProjectBundle:
     """Read a multi-sheet ``.xlsx`` workbook (plus optional DataMashup/PowerPivot) into ProjectBundle.
 
@@ -490,6 +521,7 @@ def read_excel_project(xlsx_path: Path | str) -> ProjectBundle:
     m_code = extract_m_from_xlsx(path)
     if m_code is not None and m_code.strip():
         etl_ir = parse_m(m_code, source_name=f"{path}:DataMashup")
+        etl_ir = _recover_anonymous_pipeline_name(etl_ir, data_tables)
     etl_ir = _attach_computed_columns(etl_ir, computed, diagnostics)
 
     semantic_ir = SemanticIR()
@@ -574,15 +606,43 @@ def _compute_summary_rows(bundle: ProjectBundle) -> list[tuple[str, str, object]
     return rows
 
 
-def write_excel_project(bundle: ProjectBundle, xlsx_path: Path | str) -> Path:
-    """Write a ProjectBundle as a multi-sheet ``.xlsx`` with optional Summary sheet and DataMashup M."""
+def write_excel_project(
+    bundle: ProjectBundle,
+    xlsx_path: Path | str,
+    *,
+    diagnostics: list[Diagnostic] | None = None,
+) -> Path:
+    """Write a ProjectBundle as a multi-sheet ``.xlsx`` with live formulas and DataMashup M.
+
+    Data sheets are defined as real Excel tables (ListObjects) so structured
+    references resolve. ``Summary`` measures that map onto the formula safe subset
+    are written as LIVE formulas (e.g. ``=SUM(sales[amount])``); measures outside
+    the subset fall back to static precomputed values with a diagnostic note.
+    ETL ``AddColumnStep``s are written as calculated-column formula cells.
+
+    Fallback notes are appended to ``diagnostics`` when a list is passed;
+    otherwise they are emitted as Python warnings.
+    """
     out = Path(xlsx_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     normalized = ensure_bundle_layers(bundle, data_dir_prefix="data")
+    notes: list[Diagnostic] = []
+
+    def note(code: str, message: str, *, source: str = "") -> None:
+        notes.append(
+            make_diagnostic(code, message, severity="warning", source=source, line=1, column=1)
+        )
 
     wb = openpyxl.Workbook()
     default_ws = wb.active
     first_sheet_used = False
+    valid_table_names: set[str] = set()
+
+    add_columns_by_table: dict[str, list[AddColumnStep]] = {}
+    for pipe in normalized.ir.etl.pipelines:
+        add_steps = [s for s in pipe.steps if isinstance(s, AddColumnStep)]
+        if add_steps:
+            add_columns_by_table.setdefault(pipe.name, []).extend(add_steps)
 
     for table_name, df in normalized.data_tables.items():
         if not first_sheet_used and default_ws is not None:
@@ -595,8 +655,110 @@ def write_excel_project(bundle: ProjectBundle, xlsx_path: Path | str) -> Path:
         for row in df.iter_rows():
             ws.append(list(row))
 
-    summary_rows = _compute_summary_rows(normalized)
-    if summary_rows:
+        has_rows = df.height >= 1
+        valid_name = bool(EXCEL_TABLE_NAME_RE.match(table_name))
+        if has_rows and not valid_name:
+            note(
+                "EXCEL_TABLE_NAME_INVALID",
+                f"Table '{table_name}' is not a valid Excel table name; no ListObject is "
+                "defined and live formulas are disabled for this sheet",
+                source=table_name,
+            )
+        if has_rows and valid_name:
+            total_cols = len(df.columns)
+            written_names = set(df.columns)
+            for step in add_columns_by_table.get(table_name, []):
+                if step.name in written_names:
+                    note(
+                        "EXCEL_FORMULA_COLUMN_SKIPPED",
+                        f"Calculated column '{step.name}' duplicates an existing column on "
+                        f"table '{table_name}'; skipped",
+                        source=table_name,
+                    )
+                    continue
+                try:
+                    column_formula = emit_excel_row_formula(step.expr, table_name=table_name)
+                except RosettabularError as exc:
+                    note(
+                        "EXCEL_FORMULA_COLUMN_SKIPPED",
+                        f"Calculated column '{step.name}' on table '{table_name}' is outside "
+                        f"the formula safe subset and was not written: {exc.diagnostic.message}",
+                        source=table_name,
+                    )
+                    continue
+                total_cols += 1
+                written_names.add(step.name)
+                ws.cell(row=1, column=total_cols, value=step.name)
+                for r in range(2, df.height + 2):
+                    ws.cell(row=r, column=total_cols, value=column_formula)
+            ref = f"A1:{get_column_letter(total_cols)}{df.height + 1}"
+            excel_table = Table(displayName=table_name, ref=ref)
+            excel_table.tableStyleInfo = TableStyleInfo(
+                name="TableStyleMedium9",
+                showFirstColumn=False,
+                showLastColumn=False,
+                showRowStripes=True,
+                showColumnStripes=False,
+            )
+            ws.add_table(excel_table)
+            valid_table_names.add(table_name)
+        elif add_columns_by_table.get(table_name):
+            note(
+                "EXCEL_FORMULA_COLUMN_SKIPPED",
+                f"Calculated columns on table '{table_name}' were not written (the sheet has "
+                "no data rows or no valid Excel table name)",
+                source=table_name,
+            )
+
+    # Summary sheet: live formulas where possible, static values otherwise.
+    pending: list[tuple[str, str, str | None, str]] = []
+    for tbl in normalized.ir.semantic.tables:
+        if not tbl.measures:
+            continue
+        column_types: dict[str, DataType] = {c.name: c.data_type for c in tbl.columns}
+        for measure in tbl.measures:
+            measure_formula: str | None = None
+            reason = ""
+            if tbl.name not in valid_table_names:
+                reason = f"table '{tbl.name}' has no Excel ListObject"
+            else:
+                try:
+                    measure_formula = emit_excel_aggregate_formula(
+                        measure.expr,
+                        table_name=tbl.name,
+                        column_types=column_types,
+                        valid_tables=valid_table_names,
+                    )
+                except RosettabularError as exc:
+                    reason = exc.diagnostic.message
+            pending.append((tbl.name, measure.name, measure_formula, reason))
+
+    summary_entries: list[tuple[str, str, object]] = []
+    if pending:
+        static_map: dict[tuple[str, str], object] = {}
+        if any(f is None for _, _, f, _ in pending) and normalized.data_tables:
+            for tname, mname, val in _compute_summary_rows(normalized):
+                static_map[(tname, mname)] = val
+        for tname, mname, measure_formula, reason in pending:
+            if measure_formula is not None:
+                summary_entries.append((tname, mname, measure_formula))
+                continue
+            note(
+                "EXCEL_MEASURE_STATIC_FALLBACK",
+                f"Measure '{mname}' on table '{tname}' is written as a static value ({reason})",
+                source="Summary",
+            )
+            if (tname, mname) in static_map:
+                summary_entries.append((tname, mname, static_map[(tname, mname)]))
+            else:
+                note(
+                    "EXCEL_MEASURE_SKIPPED",
+                    f"Measure '{mname}' on table '{tname}' has no computable static value; "
+                    "Summary row skipped",
+                    source="Summary",
+                )
+
+    if summary_entries:
         if not first_sheet_used and default_ws is not None:
             sum_ws = default_ws
             sum_ws.title = "Summary"
@@ -604,8 +766,8 @@ def write_excel_project(bundle: ProjectBundle, xlsx_path: Path | str) -> Path:
         else:
             sum_ws = wb.create_sheet(title="Summary")
         sum_ws.append(["table", "measure", "value"])
-        for tname, mname, val in summary_rows:
-            sum_ws.append([tname, mname, val])
+        for tname, mname, value in summary_entries:
+            sum_ws.append([tname, mname, value])
 
     if not first_sheet_used and default_ws is not None:
         default_ws.title = "Data"
@@ -615,5 +777,11 @@ def write_excel_project(bundle: ProjectBundle, xlsx_path: Path | str) -> Path:
 
     if normalized.ir.etl.pipelines:
         embed_m_into_xlsx(out, emit_m(normalized.ir.etl))
+
+    if diagnostics is not None:
+        diagnostics.extend(notes)
+    else:
+        for diag in notes:
+            warnings.warn(f"[{diag.code}] {diag.message}", stacklevel=2)
 
     return out
