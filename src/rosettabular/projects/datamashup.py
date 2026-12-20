@@ -1,4 +1,14 @@
-"""MS-QDEFF DataMashup binary encoder/decoder and Excel customXml helpers."""
+"""MS-QDEFF DataMashup binary encoder/decoder and Excel customXml helpers.
+
+Maintenance note (design policy 「格式は委譲、意味は自前」): this module is
+deliberately self-maintained. As of 2026-12 no delegation target exposes a
+clean library API for the MS-QDEFF container codec — pbix-mcp's mashup
+handling lives in server-internal private functions tied to extracted work
+directories, and pbi-tools is a Windows/C# tool. Should a library with a
+stable encode/decode API appear, this module's public functions
+(`decode_datamashup_bytes`, `encode_datamashup_bytes`, `extract_m_from_xlsx`,
+`embed_m_into_xlsx`) are the seam to replace its internals with a delegation.
+"""
 
 from __future__ import annotations
 
