@@ -28,6 +28,9 @@ dependencies = [
     "xlsxwriter>=3.3.7",
 ]
 
+[project.optional-dependencies]
+pbix = ["pbix-mcp>=0.9.154,<0.10"]
+
 [project.urls]
 Homepage = "https://github.com/iotaish/rosettabular"
 Repository = "https://github.com/iotaish/rosettabular"
@@ -51,7 +54,7 @@ plugins = ["pydantic.mypy"]
 mypy_path = "src"
 
 [[tool.mypy.overrides]]
-module = ["pbixray", "pbixray.*", "pandas", "pandas.*"]
+module = ["pbixray", "pbixray.*", "pandas", "pandas.*", "pbix_mcp", "pbix_mcp.*"]
 ignore_missing_imports = true
 
 [tool.pyright]
@@ -64,6 +67,7 @@ testpaths = ["tests"]
 [dependency-groups]
 dev = [
     "mypy>=2.5.0",
+    "pbix-mcp>=0.9.154,<0.10",
     "pyright>=1.1.414",
     "pytest>=9.2.0",
     "ruff>=0.17.8",
