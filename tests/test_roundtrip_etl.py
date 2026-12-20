@@ -18,7 +18,10 @@ from rosettabular.ir.diagnostics import ParseError, UnsupportedSemanticsError
 from rosettabular.ir.etl_ir import (
     AddColumnStep,
     CastColumnsStep,
+    ConcatStep,
     DropColumnsStep,
+    EtlIR,
+    EtlPipeline,
     FilterRowsStep,
     JoinStep,
     LiteralExpr,
@@ -648,3 +651,129 @@ def test_m_replace_text_multi_column_and_errors() -> None:
     with pytest.raises(UnsupportedSemanticsError) as exc:
         parse_m(bad_replacer, source_name="badrep.m")
     assert exc.value.diagnostic.code == "M_UNSUPPORTED_REPLACER"
+
+
+def test_polars_emit_sanitized_pipeline_names_roundtrip() -> None:
+    """Pipeline names that are invalid Python identifiers must roundtrip via the registry."""
+    ir = EtlIR(
+        pipelines=(
+            EtlPipeline(
+                name="Supply Analytics",
+                steps=(SourceStep(op="source", format="parquet", path="data/a.parquet"),),
+            ),
+            EtlPipeline(
+                name="Supply_Analytics",
+                steps=(SourceStep(op="source", format="parquet", path="data/b.parquet"),),
+            ),
+            EtlPipeline(
+                name="2024 Sales",
+                steps=(SourceStep(op="source", format="csv", path="data/c.csv"),),
+            ),
+            EtlPipeline(
+                name="class",
+                steps=(SourceStep(op="source", format="csv", path="data/d.csv"),),
+            ),
+            EtlPipeline(
+                name="combined",
+                steps=(
+                    ConcatStep(op="concat", pipelines=("Supply Analytics", "2024 Sales")),
+                    JoinStep(
+                        op="join",
+                        right_pipeline="class",
+                        left_on=("id",),
+                        right_on=("id",),
+                        how="left",
+                        right_columns=("value",),
+                    ),
+                ),
+            ),
+        )
+    )
+    code = emit_polars(ir)
+    # Emitted code must be valid, executable Python.
+    tree = ast.parse(code)
+    assert "_rosettabular_pipeline_names" in code
+    assert "Supply Analytics = (" not in code
+
+    # Structural roundtrip through the parser restores the original names.
+    ir2 = parse_polars(code, source_name="sanitized.py")
+    assert ir2 == ir
+    assert [p.name for p in ir2.pipelines] == [
+        "Supply Analytics",
+        "Supply_Analytics",
+        "2024 Sales",
+        "class",
+        "combined",
+    ]
+    join_step = ir2.pipelines[-1].steps[1]
+    assert isinstance(join_step, JoinStep)
+    assert join_step.right_pipeline == "class"
+    concat_step = ir2.pipelines[-1].steps[0]
+    assert isinstance(concat_step, ConcatStep)
+    assert concat_step.pipelines == ("Supply Analytics", "2024 Sales")
+
+    # Text idempotency: emit(parse(emit(ir))) == emit(ir).
+    assert emit_polars(ir2) == code
+
+    # The sanitized identifiers are distinct even for colliding names.
+    idents = {
+        stmt.targets[0].id
+        for stmt in tree.body
+        if isinstance(stmt, ast.Assign)
+        and isinstance(stmt.targets[0], ast.Name)
+        and stmt.targets[0].id != "_rosettabular_pipeline_names"
+    }
+    assert len(idents) == 5
+
+    # Executing the emitted script yields one LazyFrame per pipeline.
+    ns: dict[str, object] = {}
+    exec(compile(code, "<sanitized>", "exec"), ns)
+    frames = {k: v for k, v in ns.items() if isinstance(v, pl.LazyFrame)}
+    assert len(frames) == 5
+
+
+def test_polars_emit_clean_names_keep_legacy_output() -> None:
+    """Valid-identifier names must produce byte-identical output without a registry."""
+    ir = EtlIR(
+        pipelines=(
+            EtlPipeline(
+                name="main",
+                steps=(SourceStep(op="source", format="parquet", path="data/a.parquet"),),
+            ),
+        )
+    )
+    code = emit_polars(ir)
+    assert "_rosettabular_pipeline_names" not in code
+    assert code == "import polars as pl\n\nmain = (\n    pl.scan_parquet('data/a.parquet')\n)\n"
+    assert parse_polars(code, source_name="clean.py") == ir
+
+
+def test_polars_parse_invalid_registry_diagnostics() -> None:
+    """Malformed pipeline-name registries must raise precise diagnostics."""
+    non_dict = (
+        "import polars as pl\n\n"
+        "_rosettabular_pipeline_names = 42\n\n"
+        "main = (\n    pl.scan_parquet('data/a.parquet')\n)\n"
+    )
+    with pytest.raises(ParseError) as exc:
+        parse_polars(non_dict, source_name="bad1.py")
+    assert exc.value.diagnostic.code == "POLARS_INVALID_REGISTRY"
+
+    non_str = (
+        "import polars as pl\n\n"
+        "_rosettabular_pipeline_names = {'main': 42}\n\n"
+        "main = (\n    pl.scan_parquet('data/a.parquet')\n)\n"
+    )
+    with pytest.raises(ParseError) as exc:
+        parse_polars(non_str, source_name="bad2.py")
+    assert exc.value.diagnostic.code == "POLARS_INVALID_REGISTRY"
+
+    duplicate = (
+        "import polars as pl\n\n"
+        "_rosettabular_pipeline_names = {'a': 'A'}\n"
+        "_rosettabular_pipeline_names = {'b': 'B'}\n\n"
+        "a = (\n    pl.scan_parquet('data/a.parquet')\n)\n"
+    )
+    with pytest.raises(ParseError) as exc:
+        parse_polars(duplicate, source_name="bad3.py")
+    assert exc.value.diagnostic.code == "POLARS_DUPLICATE_REGISTRY"
