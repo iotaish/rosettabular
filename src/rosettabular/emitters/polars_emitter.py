@@ -25,7 +25,9 @@ from rosettabular.ir.etl_ir import (
     IsNullExpr,
     JoinStep,
     LiteralExpr,
+    LiteralTableStep,
     RenameColumnsStep,
+    ReplaceTextStep,
     SelectColumnsStep,
     SortStep,
     SourceStep,
@@ -140,17 +142,23 @@ def _topo_sort_pipelines(pipelines: tuple[EtlPipeline, ...]) -> list[EtlPipeline
 
 
 def _emit_pipeline(pipeline: EtlPipeline) -> str:
-    if not pipeline.steps or not isinstance(pipeline.steps[0], (SourceStep, ConcatStep)):
+    if not pipeline.steps or not isinstance(
+        pipeline.steps[0], (SourceStep, LiteralTableStep, ConcatStep)
+    ):
         raise EmitError(
             make_diagnostic(
                 "POLARS_EMIT_SOURCE_ERROR",
-                f"Pipeline '{pipeline.name}' must start with a SourceStep or ConcatStep",
+                f"Pipeline '{pipeline.name}' must start with a SourceStep, "
+                "LiteralTableStep, or ConcatStep",
             )
         )
     first = pipeline.steps[0]
     if isinstance(first, ConcatStep):
         items = ", ".join(first.pipelines)
         lines = [f"pl.concat([{items}])"]
+    elif isinstance(first, LiteralTableStep):
+        columns = {c: [row[i] for row in first.rows] for i, c in enumerate(first.columns)}
+        lines = [f"pl.LazyFrame({columns!r})"]
     elif first.format == "parquet":
         lines = [f"pl.scan_parquet({first.path!r})"]
     elif first.format == "csv":
@@ -213,6 +221,19 @@ def _emit_pipeline(pipeline: EtlPipeline) -> str:
         elif isinstance(step, FillNullStep):
             exprs = ", ".join(f"pl.col({col!r}).fill_null({step.value!r})" for col in step.columns)
             lines.append(f".with_columns([{exprs}])")
+        elif isinstance(step, ReplaceTextStep):
+            exprs = ", ".join(
+                f"pl.col({col!r}).str.replace_all({step.old!r}, {step.new!r}, literal=True)"
+                for col in step.columns
+            )
+            lines.append(f".with_columns([{exprs}])")
+        else:
+            raise EmitError(
+                make_diagnostic(
+                    "POLARS_EMIT_STEP_ERROR",
+                    f"Unsupported ETL step type '{type(step).__name__}'",
+                )
+            )
 
     chain = "\n    ".join(lines)
     return f"{pipeline.name} = (\n    {chain}\n)"

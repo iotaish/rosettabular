@@ -34,8 +34,10 @@ from rosettabular.ir.etl_ir import (
     JoinKind,
     JoinStep,
     LiteralExpr,
+    LiteralTableStep,
     LiteralValue,
     RenameColumnsStep,
+    ReplaceTextStep,
     SelectColumnsStep,
     SortKey,
     SortStep,
@@ -158,7 +160,8 @@ class _PolarsParser:
         if not calls:
             raise self._err_unsupported(
                 "POLARS_UNSUPPORTED_EXPR",
-                "Expected a Polars method chain starting from pl.scan_parquet/scan_csv/read_excel",
+                "Expected a Polars method chain starting from "
+                "pl.scan_parquet/scan_csv/read_excel/LazyFrame",
                 expr,
             )
 
@@ -223,7 +226,7 @@ class _PolarsParser:
             idx += 1
         return tuple(steps)
 
-    def _parse_source(self, call: ast.Call) -> SourceStep | ConcatStep:
+    def _parse_source(self, call: ast.Call) -> SourceStep | LiteralTableStep | ConcatStep:
         if self._is_pl_attr(call.func, "concat"):
             if len(call.args) != 1 or not isinstance(call.args[0], (ast.List, ast.Tuple)):
                 raise self._err_parse(
@@ -266,10 +269,74 @@ class _PolarsParser:
                 if kw.arg == "sheet_name":
                     sheet = self._extract_str(kw.value)
             return SourceStep(op="source", format="excel", path=path, sheet=sheet)
+        if self._is_pl_attr(call.func, "LazyFrame"):
+            return self._parse_literal_frame(call)
         raise self._err_unsupported(
             "POLARS_UNSUPPORTED_SOURCE",
-            "Pipeline must begin with pl.scan_parquet(...), pl.scan_csv(...), or pl.read_excel(...)",
+            "Pipeline must begin with pl.scan_parquet(...), pl.scan_csv(...), "
+            "pl.read_excel(...), or pl.LazyFrame({...})",
             call,
+        )
+
+    def _parse_literal_frame(self, call: ast.Call) -> LiteralTableStep:
+        """Parse a ``pl.LazyFrame({'col': [v, ...], ...})`` pipeline head."""
+        if len(call.args) != 1 or not isinstance(call.args[0], ast.Dict):
+            raise self._err_unsupported(
+                "POLARS_UNSUPPORTED_LITERAL_TABLE",
+                "pl.LazyFrame(...) head requires a single dict literal "
+                "mapping column names to lists of literal values",
+                call,
+            )
+        columns: list[str] = []
+        col_values: list[list[LiteralValue]] = []
+        for k_node, v_node in zip(call.args[0].keys, call.args[0].values, strict=True):
+            if k_node is None:
+                raise self._err_unsupported(
+                    "POLARS_UNSUPPORTED_LITERAL_TABLE",
+                    "Dict unpacking in pl.LazyFrame is unsupported",
+                    call,
+                )
+            columns.append(self._extract_str(k_node))
+            if not isinstance(v_node, (ast.List, ast.Tuple)):
+                raise self._err_unsupported(
+                    "POLARS_UNSUPPORTED_LITERAL_TABLE",
+                    "pl.LazyFrame dict values must be lists of literal values",
+                    v_node,
+                )
+            col_values.append([self._parse_literal_const(el) for el in v_node.elts])
+        lengths = {len(v) for v in col_values}
+        if len(lengths) > 1:
+            raise self._err_parse(
+                "POLARS_LITERAL_TABLE_LENGTH_MISMATCH",
+                "pl.LazyFrame column lists must all have the same length",
+                call,
+            )
+        row_count = lengths.pop() if lengths else 0
+        rows = tuple(tuple(col_values[c][r] for c in range(len(columns))) for r in range(row_count))
+        return LiteralTableStep(op="literal_table", columns=tuple(columns), rows=rows)
+
+    def _parse_literal_const(self, node: ast.expr) -> LiteralValue:
+        if isinstance(node, ast.Constant):
+            val = node.value
+            if val is None or isinstance(val, bool | int | float | str):
+                return val
+            raise self._err_unsupported(
+                "POLARS_UNSUPPORTED_LITERAL",
+                f"Unsupported literal value {val!r}",
+                node,
+            )
+        if (
+            isinstance(node, ast.UnaryOp)
+            and isinstance(node.op, ast.USub)
+            and isinstance(node.operand, ast.Constant)
+            and isinstance(node.operand.value, int | float)
+            and not isinstance(node.operand.value, bool)
+        ):
+            return -node.operand.value
+        raise self._err_unsupported(
+            "POLARS_UNSUPPORTED_LITERAL",
+            "Expected a scalar literal (null/boolean/number/string)",
+            node,
         )
 
     def _extract_str(self, node: ast.expr) -> str:
@@ -400,6 +467,34 @@ class _PolarsParser:
         if all_fill_null and fill_cols:
             return [FillNullStep(op="fill_null", columns=tuple(fill_cols), value=fill_val)]
 
+        # Recognize str.replace_all-only with_columns calls -> ReplaceTextStep.
+        replace_cols: list[str] = []
+        replace_old: str | None = None
+        replace_new: str | None = None
+        all_replace = bool(raw_exprs) and not call.keywords
+        if all_replace:
+            for raw in raw_exprs:
+                matched = self._match_replace_all(raw)
+                if matched is None:
+                    all_replace = False
+                    break
+                col_name, old_val, new_val = matched
+                if replace_old is None:
+                    replace_old, replace_new = old_val, new_val
+                elif old_val != replace_old or new_val != replace_new:
+                    all_replace = False
+                    break
+                replace_cols.append(col_name)
+        if all_replace and replace_cols and replace_old is not None and replace_new is not None:
+            return [
+                ReplaceTextStep(
+                    op="replace_text",
+                    columns=tuple(replace_cols),
+                    old=replace_old,
+                    new=replace_new,
+                )
+            ]
+
         for raw in raw_exprs:
             if (
                 isinstance(raw, ast.Call)
@@ -444,6 +539,40 @@ class _PolarsParser:
             AddColumnStep(op="add_column", name=name, expr=self._parse_expr(val))
             for name, val in items
         ]
+
+    def _match_replace_all(self, node: ast.expr) -> tuple[str, str, str] | None:
+        """Recognize ``pl.col('c').str.replace_all('old', 'new', literal=True)``."""
+        if not (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "replace_all"
+        ):
+            return None
+        if len(node.args) != 2 or len(node.keywords) != 1:
+            return None
+        literal_kw = node.keywords[0]
+        if literal_kw.arg != "literal":
+            return None
+        literal_val = literal_kw.value
+        if not (isinstance(literal_val, ast.Constant) and literal_val.value is True):
+            return None
+        str_attr = node.func.value
+        if not (isinstance(str_attr, ast.Attribute) and str_attr.attr == "str"):
+            return None
+        col_call = str_attr.value
+        if not (
+            isinstance(col_call, ast.Call)
+            and self._is_pl_attr(col_call.func, "col")
+            and len(col_call.args) == 1
+        ):
+            return None
+        try:
+            col_name = self._extract_str(col_call.args[0])
+            old_val = self._extract_str(node.args[0])
+            new_val = self._extract_str(node.args[1])
+        except ParseError:
+            return None
+        return (col_name, old_val, new_val)
 
     def _parse_join(self, call: ast.Call) -> JoinStep:
         if not call.args:

@@ -249,3 +249,121 @@ def test_audit_project_all_formats_and_cli(tmp_path: Path) -> None:
     r_ver = runner.invoke(app, ["--version"])
     assert r_ver.exit_code == 0, r_ver.output
     assert __version__ in r_ver.output
+
+
+def _realfile_blob(payload: object) -> str:
+    """Build a Power BI embedded-table blob: raw-deflate(json) then base64."""
+    import base64
+    import zlib
+
+    raw = json.dumps(payload).encode("utf-8")
+    compressor = zlib.compressobj(wbits=-15)
+    compressed = compressor.compress(raw) + compressor.flush()
+    return base64.b64encode(compressed).decode("ascii")
+
+
+class _RealWorldMPatternPBIXRay:
+    """Fake PBIXRay model carrying the six real-world M query patterns."""
+
+    def __init__(self) -> None:
+        logo_blob = _realfile_blob([["<svg>logo</svg>"]])
+        month_blob = _realfile_blob([["7", "January"], ["12", "June\nJune"]])
+        self.schema = pd.DataFrame([])
+        self.dax_columns = pd.DataFrame([])
+        self.dax_measures = pd.DataFrame([])
+        self.relationships = pd.DataFrame([])
+        self.power_query = pd.DataFrame(
+            [
+                {
+                    "TableName": "Supply Analytics",
+                    "Expression": (
+                        "let\n"
+                        '    Source = Excel.Workbook(File.Contents("C:\\data\\Backorders2.xlsx"), null, true),\n'
+                        '    #"bank-full2_Sheet" = Source{[Item="Backorders",Kind="Sheet"]}[Data],\n'
+                        '    #"Promoted Headers" = Table.PromoteHeaders(#"bank-full2_Sheet", [PromoteAllScalars=true]),\n'
+                        '    #"Changed Type" = Table.TransformColumnTypes(#"Promoted Headers",{{"Col", type number}}),\n'
+                        '    #"Removed Columns" = Table.RemoveColumns(#"Changed Type",{"Col"}),\n'
+                        '    #"Filtered Rows" = Table.SelectRows(#"Removed Columns", each true)\n'
+                        "in\n"
+                        '    #"Filtered Rows"'
+                    ),
+                },
+                {
+                    "TableName": "Risk",
+                    "Expression": (
+                        "let\n"
+                        '    Source = Excel.Workbook(AzureStorage.BlobContents("https://example.blob.core.windows.net/demo.xlsx"), null, true),\n'
+                        '    Sheet1_Sheet = Source{[Item="Sheet1",Kind="Sheet"]}[Data],\n'
+                        '    #"Promoted Headers" = Table.PromoteHeaders(Sheet1_Sheet, [PromoteAllScalars=true]),\n'
+                        '    #"Changed Type" = Table.TransformColumnTypes(#"Promoted Headers",{{"Product ID", Int64.Type}})\n'
+                        "in\n"
+                        '    #"Changed Type"'
+                    ),
+                },
+                {
+                    "TableName": "Explanations",
+                    "Expression": (
+                        "let\n"
+                        '    Source = Excel.Workbook(File.Contents("C:\\data\\Explanations.xlsx"), null, true),\n'
+                        '    Sheet1_Sheet = Source{[Item="Sheet1",Kind="Sheet"]}[Data],\n'
+                        '    #"Promoted Headers" = Table.PromoteHeaders(Sheet1_Sheet, [PromoteAllScalars=true]),\n'
+                        '    #"Changed Type" = Table.TransformColumnTypes(#"Promoted Headers",{{"Product ID", Int64.Type}, {"Location", type text}})\n'
+                        "in\n"
+                        '    #"Changed Type"'
+                    ),
+                },
+                {
+                    "TableName": "Logo",
+                    "Expression": (
+                        "let\n"
+                        f'    Source = Table.FromRows(Json.Document(Binary.Decompress(Binary.FromText("{logo_blob}", BinaryEncoding.Base64), Compression.Deflate)), let _t = ((type text) meta [Serialized.Text = true]) in type table [URL = _t]),\n'
+                        '    #"Changed Type" = Table.TransformColumnTypes(Source,{{"URL", type text}})\n'
+                        "in\n"
+                        '    #"Changed Type"'
+                    ),
+                },
+                {
+                    "TableName": "Month",
+                    "Expression": (
+                        "let\n"
+                        f'    Source = Table.FromRows(Json.Document(Binary.Decompress(Binary.FromText("{month_blob}", BinaryEncoding.Base64), Compression.Deflate)), let _t = ((type text) meta [Serialized.Text = true]) in type table [ID = _t, Month = _t]),\n'
+                        '    #"Changed Type" = Table.TransformColumnTypes(Source,{{"ID", Int64.Type}, {"Month", type text}}),\n'
+                        '    #"Replaced Value" = Table.ReplaceValue(#"Changed Type","June#(lf)June","June",Replacer.ReplaceText,{"Month"})\n'
+                        "in\n"
+                        '    #"Replaced Value"'
+                    ),
+                },
+                {
+                    "TableName": "Backorder Percentage",
+                    "Expression": (
+                        "let\n"
+                        '    Source = Excel.Workbook(File.Contents("C:\\data\\Backorders %.xlsx"), null, true),\n'
+                        '    Sheet1_Sheet = Source{[Item="Sheet1",Kind="Sheet"]}[Data],\n'
+                        '    #"Promoted Headers" = Table.PromoteHeaders(Sheet1_Sheet, [PromoteAllScalars=true]),\n'
+                        '    #"Changed Type" = Table.TransformColumnTypes(#"Promoted Headers",{{"Month", type text}, {"Backorder %", type number}})\n'
+                        "in\n"
+                        '    #"Changed Type"'
+                    ),
+                },
+            ]
+        )
+
+
+def test_audit_real_world_m_patterns_etl_coverage() -> None:
+    report = audit_pbixray_model(_RealWorldMPatternPBIXRay(), source_name="supply-chain.pbix")
+    etl = report.by_category["etl"]
+    assert etl.total == 6
+    assert etl.supported == 5
+    assert etl.unsupported == 1
+
+    unsupported = [item for item in report.items if not item.supported]
+    assert len(unsupported) == 1
+    assert unsupported[0].category == "etl"
+    assert unsupported[0].name == "Risk"
+    assert unsupported[0].diagnostic is not None
+    assert unsupported[0].diagnostic.code == "M_UNSUPPORTED_CLOUD_SOURCE"
+    assert report.error_code_counts == {"M_UNSUPPORTED_CLOUD_SOURCE": 1}
+
+    rendered = format_audit_report(report)
+    assert "etl: 5/6" in rendered
+    assert "M_UNSUPPORTED_CLOUD_SOURCE" in rendered

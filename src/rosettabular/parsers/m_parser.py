@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
+import json
+import zlib
 from dataclasses import dataclass
 
 from rosettabular.ir.diagnostics import ParseError, UnsupportedSemanticsError, make_diagnostic
@@ -34,8 +38,10 @@ from rosettabular.ir.etl_ir import (
     JoinKind,
     JoinStep,
     LiteralExpr,
+    LiteralTableStep,
     LiteralValue,
     RenameColumnsStep,
+    ReplaceTextStep,
     SelectColumnsStep,
     SortKey,
     SortStep,
@@ -93,6 +99,38 @@ _M_SCALAR_FUNC_MAP: dict[str, EtlFuncName] = {
     "Date.Day": "day",
 }
 
+_M_CLOUD_SOURCE_FUNCS: frozenset[str] = frozenset(
+    {
+        "ActiveDirectory.Domains",
+        "AnalysisServices.Databases",
+        "AzureStorage.BlobContents",
+        "AzureStorage.Blobs",
+        "AzureStorage.DataLakeContents",
+        "AzureStorage.FileContents",
+        "GoogleBigQuery.Database",
+        "Hdfs.Contents",
+        "OData.Feed",
+        "Odbc.DataSource",
+        "Odbc.Query",
+        "OleDb.DataSource",
+        "OleDb.Query",
+        "Salesforce.Data",
+        "SharePoint.Contents",
+        "SharePoint.Files",
+        "Sql.Database",
+        "Sql.Databases",
+        "Web.BrowserContents",
+        "Web.Contents",
+    }
+)
+
+_M_ESCAPE_CODES: dict[str, str] = {
+    "lf": "\n",
+    "cr": "\r",
+    "tab": "\t",
+    "#": "#",
+}
+
 _KEYWORDS = frozenset(
     {
         "let",
@@ -120,6 +158,57 @@ class _Token:
     value: str
     line: int
     column: int
+
+
+@dataclass(frozen=True)
+class _IdentityRef:
+    """Marker: a let binding that aliases a previously defined source-like binding
+    (e.g. ``Table.PromoteHeaders(<source ref>, ...)``) and contributes no step."""
+
+    name: str
+
+
+def _consume_escape(
+    source: str,
+    i: int,
+    line: int,
+    col: int,
+    source_name: str,
+) -> tuple[str, int, int, int]:
+    """Decode an M escape sequence like ``#(lf)`` at position ``i`` (pointing at '#').
+
+    Returns ``(decoded_char, new_i, new_line, new_col)``.
+    """
+    end = source.find(")", i + 2)
+    if end == -1:
+        raise ParseError(
+            make_diagnostic(
+                "M_UNTERMINATED_ESCAPE",
+                "Unterminated escape sequence (expected '#(code)')",
+                source=source_name,
+                line=line,
+                column=col,
+            )
+        )
+    code = source[i + 2 : end]
+    if code not in _M_ESCAPE_CODES:
+        raise ParseError(
+            make_diagnostic(
+                "M_UNKNOWN_ESCAPE",
+                f"Unknown escape sequence '#({code})' (supported: #(lf), #(cr), #(tab), #(#))",
+                source=source_name,
+                line=line,
+                column=col,
+            )
+        )
+    new_i = end + 1
+    for k in range(i, new_i):
+        if source[k] == "\n":
+            line += 1
+            col = 1
+        else:
+            col += 1
+    return _M_ESCAPE_CODES[code], new_i, line, col
 
 
 def _tokenize(source: str, source_name: str) -> list[_Token]:
@@ -176,6 +265,10 @@ def _tokenize(source: str, source_name: str) -> list[_Token]:
             chars: list[str] = []
             while i < n:
                 c = source[i]
+                if c == "#" and i + 1 < n and source[i + 1] == "(":
+                    decoded, i, line, col = _consume_escape(source, i, line, col, source_name)
+                    chars.append(decoded)
+                    continue
                 if c == '"':
                     if i + 1 < n and source[i + 1] == '"':
                         chars.append('"')
@@ -211,6 +304,10 @@ def _tokenize(source: str, source_name: str) -> list[_Token]:
             chars = []
             while i < n:
                 c = source[i]
+                if c == "#" and i + 1 < n and source[i + 1] == "(":
+                    decoded, i, line, col = _consume_escape(source, i, line, col, source_name)
+                    chars.append(decoded)
+                    continue
                 if c == '"':
                     if i + 1 < n and source[i + 1] == '"':
                         chars.append('"')
@@ -388,8 +485,13 @@ class _MParser:
         self._expect("KEYWORD", "let")
         steps_by_name: dict[str, EtlStep] = {}
         ordered_names: list[str] = []
+        skip_names: set[str] = set()
         pending_joins: dict[str, tuple[str, JoinStep, _Token]] = {}
         step_alias_of: dict[str, str] = {}
+        # Direct file-source bindings that can be navigated (Excel.Workbook/Csv.Document).
+        navigable_sources: set[str] = set()
+        # Source-like bindings usable as Table.PromoteHeaders reference targets.
+        source_names: set[str] = set()
 
         while True:
             name_tok = self._peek()
@@ -405,17 +507,73 @@ class _MParser:
                 )
             step_name = self._advance().value
             self._expect("OP", "=")
-            parsed = self._parse_step_rhs(steps_by_name, pending_joins, step_alias_of)
-            if isinstance(parsed, tuple):
-                join_col, join_step, join_tok = parsed
-                pending_joins[step_name] = (join_col, join_step, join_tok)
-                steps_by_name[step_name] = join_step
-                ordered_names.append(step_name)
-                step_alias_of[step_name] = step_name
+            rhs_tok = self._peek()
+            if (
+                rhs_tok.kind in {"IDENT", "QIDENT"}
+                and self._peek(1).kind == "OP"
+                and self._peek(1).value in {"{", "["}
+            ):
+                self._parse_source_navigation(
+                    step_name,
+                    steps_by_name,
+                    ordered_names,
+                    skip_names,
+                    navigable_sources,
+                    source_names,
+                )
             else:
-                steps_by_name[step_name] = parsed
-                ordered_names.append(step_name)
-                step_alias_of[step_name] = step_name
+                is_file_source = rhs_tok.kind == "IDENT" and rhs_tok.value in {
+                    "Excel.Workbook",
+                    "Csv.Document",
+                }
+                parsed = self._parse_step_rhs(
+                    steps_by_name, pending_joins, step_alias_of, source_names
+                )
+                if isinstance(parsed, tuple):
+                    join_col, join_step, join_tok = parsed
+                    pending_joins[step_name] = (join_col, join_step, join_tok)
+                    steps_by_name[step_name] = join_step
+                    ordered_names.append(step_name)
+                    step_alias_of[step_name] = step_name
+                elif isinstance(parsed, _IdentityRef):
+                    # Identity binding (e.g. Table.PromoteHeaders on a source
+                    # reference): alias the referenced step, contribute no step.
+                    ref_step = steps_by_name.get(parsed.name)
+                    if ref_step is None:
+                        raise UnsupportedSemanticsError(
+                            make_diagnostic(
+                                "M_UNKNOWN_STEP",
+                                f"Identity reference '{parsed.name}' is not defined",
+                                source=self._source_name,
+                                line=rhs_tok.line,
+                                column=rhs_tok.column,
+                            )
+                        )
+                    steps_by_name[step_name] = ref_step
+                    skip_names.add(step_name)
+                    ordered_names.append(step_name)
+                    step_alias_of[step_name] = step_name
+                    if parsed.name in source_names:
+                        source_names.add(step_name)
+                else:
+                    if isinstance(parsed, LiteralTableStep) and any(
+                        n not in skip_names for n in ordered_names
+                    ):
+                        raise UnsupportedSemanticsError(
+                            make_diagnostic(
+                                "M_UNSUPPORTED_FROM_ROWS",
+                                "Table.FromRows must be the first step of the pipeline",
+                                source=self._source_name,
+                                line=rhs_tok.line,
+                                column=rhs_tok.column,
+                            )
+                        )
+                    steps_by_name[step_name] = parsed
+                    ordered_names.append(step_name)
+                    step_alias_of[step_name] = step_name
+                    if is_file_source and isinstance(parsed, SourceStep):
+                        navigable_sources.add(step_name)
+                        source_names.add(step_name)
             if self._match("OP", ",") is None:
                 break
 
@@ -434,17 +592,142 @@ class _MParser:
             )
         final_steps: list[EtlStep] = []
         for sname in ordered_names:
-            if sname in steps_by_name:
-                step = steps_by_name[sname]
-                final_steps.append(step)
+            if sname in steps_by_name and sname not in skip_names:
+                final_steps.append(steps_by_name[sname])
         return tuple(final_steps)
+
+    def _parse_source_navigation(
+        self,
+        step_name: str,
+        steps_by_name: dict[str, EtlStep],
+        ordered_names: list[str],
+        skip_names: set[str],
+        navigable_sources: set[str],
+        source_names: set[str],
+    ) -> None:
+        """Parse ``Name = Base{[Item="X",Kind="Sheet"]}[Data]`` source navigation.
+
+        The navigated sheet replaces the base binding's SourceStep in place and
+        the navigation binding itself contributes no additional step.
+        """
+        base_tok = self._peek()
+        base_name = self._expect_name()
+        opener = self._advance()
+        if opener.value == "[":
+            raise UnsupportedSemanticsError(
+                make_diagnostic(
+                    "M_UNSUPPORTED_NAVIGATION",
+                    f"Field access on '{base_name}' is not supported; expected record navigation "
+                    f'like {base_name}{{[Item="Sheet",Kind="Sheet"]}}[Data]',
+                    source=self._source_name,
+                    line=opener.line,
+                    column=opener.column,
+                )
+            )
+        if self._peek().kind != "OP" or self._peek().value != "[":
+            tok = self._peek()
+            raise UnsupportedSemanticsError(
+                make_diagnostic(
+                    "M_UNSUPPORTED_NAVIGATION",
+                    "Index-based navigation is not supported; use the record form "
+                    '{[Item="Sheet",Kind="Sheet"]}[Data]',
+                    source=self._source_name,
+                    line=tok.line,
+                    column=tok.column,
+                )
+            )
+        self._expect("OP", "[")
+        item: str | None = None
+        while True:
+            key_tok = self._expect("IDENT")
+            self._expect("OP", "=")
+            val_tok = self._expect("STRING")
+            if key_tok.value == "Item":
+                item = val_tok.value
+            elif key_tok.value == "Kind" and val_tok.value != "Sheet":
+                raise UnsupportedSemanticsError(
+                    make_diagnostic(
+                        "M_UNSUPPORTED_NAVIGATION",
+                        f'Only Kind="Sheet" navigation is supported, got Kind={val_tok.value!r}',
+                        source=self._source_name,
+                        line=val_tok.line,
+                        column=val_tok.column,
+                    )
+                )
+            if self._match("OP", ",") is None:
+                break
+        self._expect("OP", "]")
+        self._expect("OP", "}")
+        self._expect("OP", "[")
+        data_tok = self._expect("IDENT")
+        if data_tok.value != "Data":
+            raise UnsupportedSemanticsError(
+                make_diagnostic(
+                    "M_UNSUPPORTED_NAVIGATION",
+                    f"Expected [Data] after the navigation record, got [{data_tok.value}]",
+                    source=self._source_name,
+                    line=data_tok.line,
+                    column=data_tok.column,
+                )
+            )
+        self._expect("OP", "]")
+        if item is None:
+            raise UnsupportedSemanticsError(
+                make_diagnostic(
+                    "M_UNSUPPORTED_NAVIGATION",
+                    'Navigation record must contain an Item="..." key',
+                    source=self._source_name,
+                    line=base_tok.line,
+                    column=base_tok.column,
+                )
+            )
+        if base_name not in navigable_sources:
+            raise UnsupportedSemanticsError(
+                make_diagnostic(
+                    "M_UNSUPPORTED_NAVIGATION",
+                    f"Navigation target '{base_name}' is not a file source binding "
+                    "(Excel.Workbook/Csv.Document)",
+                    source=self._source_name,
+                    line=base_tok.line,
+                    column=base_tok.column,
+                )
+            )
+        base_step = steps_by_name[base_name]
+        if not isinstance(base_step, SourceStep):
+            raise UnsupportedSemanticsError(
+                make_diagnostic(
+                    "M_UNSUPPORTED_NAVIGATION",
+                    f"Navigation target '{base_name}' does not hold a source step",
+                    source=self._source_name,
+                    line=base_tok.line,
+                    column=base_tok.column,
+                )
+            )
+        if base_step.sheet is not None:
+            raise UnsupportedSemanticsError(
+                make_diagnostic(
+                    "M_UNSUPPORTED_NAVIGATION",
+                    f"Source binding '{base_name}' is already navigated; multiple sheet "
+                    "navigations from one source are outside the safe subset",
+                    source=self._source_name,
+                    line=base_tok.line,
+                    column=base_tok.column,
+                )
+            )
+        new_step = SourceStep(op="source", format=base_step.format, path=base_step.path, sheet=item)
+        steps_by_name[base_name] = new_step
+        steps_by_name[step_name] = new_step
+        skip_names.add(step_name)
+        ordered_names.append(step_name)
+        source_names.add(step_name)
 
     def _parse_step_rhs(
         self,
         steps_by_name: dict[str, EtlStep],
         pending_joins: dict[str, tuple[str, JoinStep, _Token]],
         step_alias_of: dict[str, str],
-    ) -> EtlStep | tuple[str, JoinStep, _Token]:
+        source_names: set[str],
+    ) -> EtlStep | tuple[str, JoinStep, _Token] | _IdentityRef:
         tok = self._peek()
         if tok.kind != "IDENT":
             raise UnsupportedSemanticsError(
@@ -458,6 +741,18 @@ class _MParser:
             )
         func_name = tok.value
 
+        if func_name in _M_CLOUD_SOURCE_FUNCS:
+            raise UnsupportedSemanticsError(
+                make_diagnostic(
+                    "M_UNSUPPORTED_CLOUD_SOURCE",
+                    f"Cloud/external source '{func_name}' is outside the safe subset; "
+                    "download the data manually and reference a local file via "
+                    "File.Contents instead",
+                    source=self._source_name,
+                    line=tok.line,
+                    column=tok.column,
+                )
+            )
         if func_name == "Parquet.Document":
             return self._parse_parquet_source()
         if func_name == "Csv.Document":
@@ -465,7 +760,7 @@ class _MParser:
         if func_name == "Excel.Workbook":
             return self._parse_excel_source()
         if func_name == "Table.PromoteHeaders":
-            return self._parse_promote_headers()
+            return self._parse_promote_headers(source_names)
         if func_name == "Table.SelectColumns":
             return self._parse_select_columns()
         if func_name == "Table.SelectRows":
@@ -490,6 +785,8 @@ class _MParser:
             return self._parse_distinct()
         if func_name == "Table.ReplaceValue":
             return self._parse_replace_value()
+        if func_name == "Table.FromRows":
+            return self._parse_from_rows()
         if func_name == "Table.Combine":
             return self._parse_combine()
 
@@ -500,16 +797,28 @@ class _MParser:
                 source=self._source_name,
                 line=tok.line,
                 column=tok.column,
-                hint="Supported functions: Parquet/Csv/Excel source, Combine, SelectColumns, RenameColumns, RemoveColumns, Distinct, ReplaceValue(null), SelectRows, TransformColumnTypes, AddColumn, NestedJoin, ExpandTableColumn, Group, Sort",
+                hint="Supported functions: Parquet/Csv/Excel source, FromRows, Combine, SelectColumns, RenameColumns, RemoveColumns, Distinct, ReplaceValue(null/ReplaceText), SelectRows, TransformColumnTypes, AddColumn, NestedJoin, ExpandTableColumn, Group, Sort",
             )
         )
 
     def _parse_file_contents(self) -> str:
-        tok = self._expect("IDENT", "File.Contents")
+        tok = self._peek()
+        if tok.kind == "IDENT" and tok.value in _M_CLOUD_SOURCE_FUNCS:
+            raise UnsupportedSemanticsError(
+                make_diagnostic(
+                    "M_UNSUPPORTED_CLOUD_SOURCE",
+                    f"Cloud/external source '{tok.value}' is outside the safe subset; "
+                    "download the data manually and reference a local file via "
+                    "File.Contents instead",
+                    source=self._source_name,
+                    line=tok.line,
+                    column=tok.column,
+                )
+            )
+        self._expect("IDENT", "File.Contents")
         self._expect("OP", "(")
         path_tok = self._expect("STRING")
         self._expect("OP", ")")
-        _ = tok
         return path_tok.value
 
     def _parse_parquet_source(self) -> SourceStep:
@@ -553,7 +862,7 @@ class _MParser:
                 self._expect("OP", "]")
         return SourceStep(op="source", format="excel", path=path, sheet=sheet)
 
-    def _parse_promote_headers(self) -> SourceStep:
+    def _parse_promote_headers(self, source_names: set[str]) -> SourceStep | _IdentityRef:
         self._expect("IDENT", "Table.PromoteHeaders")
         self._expect("OP", "(")
         inner = self._peek()
@@ -561,11 +870,20 @@ class _MParser:
             source = self._parse_csv_source()
         elif inner.kind == "IDENT" and inner.value == "Excel.Workbook":
             source = self._parse_excel_source()
+        elif inner.kind in {"IDENT", "QIDENT"} and inner.value in source_names:
+            # Reference form: Table.PromoteHeaders(<source binding>, ...) is an
+            # identity because headers are already handled by the SourceStep.
+            ref_name = self._advance().value
+            if self._match("OP", ",") is not None:
+                self._skip_balanced_arg()
+            self._expect("OP", ")")
+            return _IdentityRef(name=ref_name)
         else:
             raise UnsupportedSemanticsError(
                 make_diagnostic(
                     "M_UNSUPPORTED_PROMOTE_HEADERS",
-                    f"Table.PromoteHeaders is only supported directly wrapping Csv.Document or Excel.Workbook, got {inner.value!r}",
+                    "Table.PromoteHeaders is only supported directly wrapping Csv.Document "
+                    f"or Excel.Workbook, or referencing a source binding, got {inner.value!r}",
                     source=self._source_name,
                     line=inner.line,
                     column=inner.column,
@@ -904,51 +1222,79 @@ class _MParser:
         self._expect("OP", ")")
         return DistinctStep(op="distinct", columns=cols)
 
-    def _parse_replace_value(self) -> FillNullStep:
+    def _parse_replace_value(self) -> FillNullStep | ReplaceTextStep:
         tok = self._expect("IDENT", "Table.ReplaceValue")
         self._expect("OP", "(")
         _ = self._expect_name()
         self._expect("OP", ",")
         old_expr = self._parse_expr()
-        if not (isinstance(old_expr, LiteralExpr) and old_expr.value is None):
-            raise UnsupportedSemanticsError(
-                make_diagnostic(
-                    "M_UNSUPPORTED_REPLACE_VALUE",
-                    "Table.ReplaceValue is only supported for replacing null values",
-                    source=self._source_name,
-                    line=tok.line,
-                    column=tok.column,
-                )
-            )
         self._expect("OP", ",")
         new_expr = self._parse_expr()
-        if not isinstance(new_expr, LiteralExpr):
-            raise UnsupportedSemanticsError(
-                make_diagnostic(
-                    "M_UNSUPPORTED_REPLACE_VALUE",
-                    "Table.ReplaceValue replacement must be a literal value",
-                    source=self._source_name,
-                    line=tok.line,
-                    column=tok.column,
-                )
-            )
         self._expect("OP", ",")
         replacer_tok = self._expect("IDENT")
-        if replacer_tok.value != "Replacer.ReplaceValue":
-            raise UnsupportedSemanticsError(
-                make_diagnostic(
-                    "M_UNSUPPORTED_REPLACER",
-                    f"Unsupported replacer '{replacer_tok.value}' (expected Replacer.ReplaceValue)",
-                    source=self._source_name,
-                    line=replacer_tok.line,
-                    column=replacer_tok.column,
-                )
-            )
         self._expect("OP", ",")
         cols = self._parse_string_list()
         self._expect("OP", ")")
-        val: LiteralValue = new_expr.value
-        return FillNullStep(op="fill_null", columns=cols, value=val)
+        if replacer_tok.value == "Replacer.ReplaceValue":
+            if not (isinstance(old_expr, LiteralExpr) and old_expr.value is None):
+                raise UnsupportedSemanticsError(
+                    make_diagnostic(
+                        "M_UNSUPPORTED_REPLACE_VALUE",
+                        "Table.ReplaceValue with Replacer.ReplaceValue is only supported "
+                        "for replacing null values",
+                        source=self._source_name,
+                        line=tok.line,
+                        column=tok.column,
+                    )
+                )
+            if not isinstance(new_expr, LiteralExpr):
+                raise UnsupportedSemanticsError(
+                    make_diagnostic(
+                        "M_UNSUPPORTED_REPLACE_VALUE",
+                        "Table.ReplaceValue replacement must be a literal value",
+                        source=self._source_name,
+                        line=tok.line,
+                        column=tok.column,
+                    )
+                )
+            val: LiteralValue = new_expr.value
+            return FillNullStep(op="fill_null", columns=cols, value=val)
+        if replacer_tok.value == "Replacer.ReplaceText":
+            if not (isinstance(old_expr, LiteralExpr) and isinstance(old_expr.value, str)):
+                raise UnsupportedSemanticsError(
+                    make_diagnostic(
+                        "M_UNSUPPORTED_REPLACE_VALUE",
+                        "Table.ReplaceValue with Replacer.ReplaceText requires a string "
+                        "literal as the old value",
+                        source=self._source_name,
+                        line=tok.line,
+                        column=tok.column,
+                    )
+                )
+            if not (isinstance(new_expr, LiteralExpr) and isinstance(new_expr.value, str)):
+                raise UnsupportedSemanticsError(
+                    make_diagnostic(
+                        "M_UNSUPPORTED_REPLACE_VALUE",
+                        "Table.ReplaceValue with Replacer.ReplaceText requires a string "
+                        "literal as the new value",
+                        source=self._source_name,
+                        line=tok.line,
+                        column=tok.column,
+                    )
+                )
+            return ReplaceTextStep(
+                op="replace_text", columns=cols, old=old_expr.value, new=new_expr.value
+            )
+        raise UnsupportedSemanticsError(
+            make_diagnostic(
+                "M_UNSUPPORTED_REPLACER",
+                f"Unsupported replacer '{replacer_tok.value}' "
+                "(expected Replacer.ReplaceValue or Replacer.ReplaceText)",
+                source=self._source_name,
+                line=replacer_tok.line,
+                column=replacer_tok.column,
+            )
+        )
 
     def _parse_combine(self) -> ConcatStep:
         self._expect("IDENT", "Table.Combine")
@@ -963,6 +1309,332 @@ class _MParser:
             self._expect("OP", "}")
         self._expect("OP", ")")
         return ConcatStep(op="concat", pipelines=tuple(names))
+
+    def _parse_from_rows(self) -> LiteralTableStep:
+        tok = self._expect("IDENT", "Table.FromRows")
+        self._expect("OP", "(")
+        first = self._peek()
+        if first.kind == "OP" and first.value == "{":
+            # Literal form: Table.FromRows({{1, "a"}, {2, "b"}}, {"id", "name"})
+            rows = self._parse_literal_rows()
+            self._expect("OP", ",")
+            columns = self._parse_string_list()
+            if self._match("OP", ",") is not None:
+                # Optional trailing type argument: skip it.
+                self._skip_balanced_arg()
+            self._expect("OP", ")")
+            return self._build_literal_table(tok, columns, rows)
+        if first.kind == "IDENT" and first.value == "Json.Document":
+            # Embedded form (Power BI "Enter data" tables).
+            columns, rows = self._parse_embedded_from_rows()
+            self._expect("OP", ")")
+            return self._build_literal_table(tok, columns, rows)
+        raise UnsupportedSemanticsError(
+            make_diagnostic(
+                "M_UNSUPPORTED_FROM_ROWS",
+                "Table.FromRows requires a literal row list or an embedded "
+                "Json.Document(Binary.Decompress(Binary.FromText(...))) payload",
+                source=self._source_name,
+                line=first.line,
+                column=first.column,
+            )
+        )
+
+    def _parse_literal_rows(self) -> list[list[LiteralValue]]:
+        self._expect("OP", "{")
+        rows: list[list[LiteralValue]] = []
+        if self._match("OP", "}") is None:
+            while True:
+                self._expect("OP", "{")
+                row: list[LiteralValue] = []
+                if self._match("OP", "}") is None:
+                    while True:
+                        row.append(self._parse_literal_value())
+                        if self._match("OP", ",") is None:
+                            break
+                    self._expect("OP", "}")
+                rows.append(row)
+                if self._match("OP", ",") is None:
+                    break
+            self._expect("OP", "}")
+        return rows
+
+    def _parse_literal_value(self) -> LiteralValue:
+        tok = self._peek()
+        neg = self._match("OP", "-") is not None
+        if neg:
+            tok = self._peek()
+        if tok.kind == "NUMBER":
+            self._advance()
+            num: int | float
+            if "." in tok.value:
+                num = float(tok.value)
+            else:
+                num = int(tok.value)
+            return -num if neg else num
+        if neg:
+            raise UnsupportedSemanticsError(
+                make_diagnostic(
+                    "M_UNSUPPORTED_FROM_ROWS",
+                    "Unary '-' is only supported before numeric literals in Table.FromRows",
+                    source=self._source_name,
+                    line=tok.line,
+                    column=tok.column,
+                )
+            )
+        if tok.kind == "STRING":
+            self._advance()
+            return tok.value
+        if tok.kind == "KEYWORD" and tok.value in {"true", "false", "null"}:
+            self._advance()
+            if tok.value == "true":
+                return True
+            if tok.value == "false":
+                return False
+            return None
+        raise UnsupportedSemanticsError(
+            make_diagnostic(
+                "M_UNSUPPORTED_FROM_ROWS",
+                f"Unsupported literal value {tok.value!r} in Table.FromRows "
+                "(only numbers, strings, true/false/null are supported)",
+                source=self._source_name,
+                line=tok.line,
+                column=tok.column,
+            )
+        )
+
+    def _parse_embedded_from_rows(self) -> tuple[tuple[str, ...], list[list[LiteralValue]]]:
+        """Parse the Power BI embedded-table form of Table.FromRows.
+
+        ``Table.FromRows(Json.Document(Binary.Decompress(Binary.FromText(
+        "<base64>", BinaryEncoding.Base64), Compression.Deflate))), <type expr>)``
+        """
+        self._expect("IDENT", "Json.Document")
+        self._expect("OP", "(")
+        self._expect("IDENT", "Binary.Decompress")
+        self._expect("OP", "(")
+        self._expect("IDENT", "Binary.FromText")
+        self._expect("OP", "(")
+        b64_tok = self._expect("STRING")
+        self._expect("OP", ",")
+        enc_tok = self._expect("IDENT")
+        if enc_tok.value != "BinaryEncoding.Base64":
+            raise UnsupportedSemanticsError(
+                make_diagnostic(
+                    "M_UNSUPPORTED_FROM_ROWS",
+                    f"Unsupported binary encoding '{enc_tok.value}' "
+                    "(expected BinaryEncoding.Base64)",
+                    source=self._source_name,
+                    line=enc_tok.line,
+                    column=enc_tok.column,
+                )
+            )
+        self._expect("OP", ")")
+        self._expect("OP", ",")
+        comp_tok = self._expect("IDENT")
+        if comp_tok.value != "Compression.Deflate":
+            raise UnsupportedSemanticsError(
+                make_diagnostic(
+                    "M_UNSUPPORTED_FROM_ROWS",
+                    f"Unsupported compression '{comp_tok.value}' (expected Compression.Deflate)",
+                    source=self._source_name,
+                    line=comp_tok.line,
+                    column=comp_tok.column,
+                )
+            )
+        self._expect("OP", ")")
+        self._expect("OP", ")")
+        self._expect("OP", ",")
+        columns = self._parse_table_type_columns()
+        rows = self._decode_embedded_rows(b64_tok, columns)
+        return columns, rows
+
+    def _parse_table_type_columns(self) -> tuple[str, ...]:
+        """Extract column names from a ``type table [Col = _t, ...]`` expression.
+
+        The expression may be wrapped in ``let _t = ... in type table [...]``.
+        """
+        tok = self._peek()
+        if tok.kind == "KEYWORD" and tok.value == "let":
+            self._advance()
+            depth = 0
+            while True:
+                t = self._peek()
+                if t.kind == "EOF":
+                    raise ParseError(
+                        make_diagnostic(
+                            "M_SYNTAX_ERROR",
+                            "Unterminated let expression in table type declaration",
+                            source=self._source_name,
+                            line=t.line,
+                            column=t.column,
+                        )
+                    )
+                if t.kind == "KEYWORD" and t.value == "in" and depth == 0:
+                    self._advance()
+                    break
+                if t.kind == "OP" and t.value in {"(", "[", "{"}:
+                    depth += 1
+                elif t.kind == "OP" and t.value in {")", "]", "}"}:
+                    depth -= 1
+                self._advance()
+        self._expect("KEYWORD", "type")
+        table_tok = self._expect("IDENT")
+        if table_tok.value != "table":
+            raise UnsupportedSemanticsError(
+                make_diagnostic(
+                    "M_UNSUPPORTED_FROM_ROWS",
+                    f"Expected 'type table [...]' column declaration, got 'type {table_tok.value}'",
+                    source=self._source_name,
+                    line=table_tok.line,
+                    column=table_tok.column,
+                )
+            )
+        self._expect("OP", "[")
+        columns: list[str] = []
+        if self._match("OP", "]") is None:
+            while True:
+                name_tok = self._peek()
+                if name_tok.kind not in {"IDENT", "QIDENT"}:
+                    raise ParseError(
+                        make_diagnostic(
+                            "M_SYNTAX_ERROR",
+                            "Expected column name in type table declaration, "
+                            f"got {name_tok.value!r}",
+                            source=self._source_name,
+                            line=name_tok.line,
+                            column=name_tok.column,
+                        )
+                    )
+                columns.append(self._advance().value)
+                self._expect("OP", "=")
+                depth = 0
+                while True:
+                    t = self._peek()
+                    if t.kind == "EOF":
+                        raise ParseError(
+                            make_diagnostic(
+                                "M_SYNTAX_ERROR",
+                                "Unterminated type table declaration",
+                                source=self._source_name,
+                                line=t.line,
+                                column=t.column,
+                            )
+                        )
+                    if depth == 0 and t.kind == "OP" and t.value in {",", "]"}:
+                        break
+                    if t.kind == "OP" and t.value in {"(", "[", "{"}:
+                        depth += 1
+                    elif t.kind == "OP" and t.value in {")", "]", "}"}:
+                        depth -= 1
+                    self._advance()
+                if self._match("OP", ",") is None:
+                    break
+            self._expect("OP", "]")
+        return tuple(columns)
+
+    def _decode_embedded_rows(
+        self, b64_tok: _Token, columns: tuple[str, ...]
+    ) -> list[list[LiteralValue]]:
+        try:
+            compressed = base64.b64decode(b64_tok.value, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise UnsupportedSemanticsError(
+                make_diagnostic(
+                    "M_INVALID_EMBEDDED_TABLE",
+                    f"Invalid base64 payload in Binary.FromText: {exc}",
+                    source=self._source_name,
+                    line=b64_tok.line,
+                    column=b64_tok.column,
+                )
+            ) from exc
+        try:
+            raw = zlib.decompress(compressed, wbits=-15)
+        except zlib.error as exc:
+            raise UnsupportedSemanticsError(
+                make_diagnostic(
+                    "M_INVALID_EMBEDDED_TABLE",
+                    f"Invalid deflate payload in Binary.Decompress: {exc}",
+                    source=self._source_name,
+                    line=b64_tok.line,
+                    column=b64_tok.column,
+                )
+            ) from exc
+        try:
+            data: object = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise UnsupportedSemanticsError(
+                make_diagnostic(
+                    "M_INVALID_EMBEDDED_TABLE",
+                    f"Invalid JSON payload in embedded table: {exc}",
+                    source=self._source_name,
+                    line=b64_tok.line,
+                    column=b64_tok.column,
+                )
+            ) from exc
+        if not isinstance(data, list):
+            raise UnsupportedSemanticsError(
+                make_diagnostic(
+                    "M_INVALID_EMBEDDED_TABLE",
+                    "Embedded table payload must be a JSON array of rows",
+                    source=self._source_name,
+                    line=b64_tok.line,
+                    column=b64_tok.column,
+                )
+            )
+        rows: list[list[LiteralValue]] = []
+        for item in data:
+            values: list[object]
+            if isinstance(item, list):
+                values = item
+            elif isinstance(item, dict):
+                values = [item.get(c) for c in columns]
+            else:
+                raise UnsupportedSemanticsError(
+                    make_diagnostic(
+                        "M_INVALID_EMBEDDED_TABLE",
+                        "Each embedded table row must be a JSON array or object",
+                        source=self._source_name,
+                        line=b64_tok.line,
+                        column=b64_tok.column,
+                    )
+                )
+            rows.append([self._coerce_embedded_literal(v, b64_tok) for v in values])
+        return rows
+
+    def _coerce_embedded_literal(self, value: object, tok: _Token) -> LiteralValue:
+        if value is None or isinstance(value, bool | str | int | float):
+            return value
+        raise UnsupportedSemanticsError(
+            make_diagnostic(
+                "M_INVALID_EMBEDDED_TABLE",
+                f"Unsupported embedded table value {value!r} "
+                "(only null/boolean/number/string are supported)",
+                source=self._source_name,
+                line=tok.line,
+                column=tok.column,
+            )
+        )
+
+    def _build_literal_table(
+        self, tok: _Token, columns: tuple[str, ...], rows: list[list[LiteralValue]]
+    ) -> LiteralTableStep:
+        width = len(columns)
+        padded: list[tuple[LiteralValue, ...]] = []
+        for row in rows:
+            if len(row) > width:
+                raise UnsupportedSemanticsError(
+                    make_diagnostic(
+                        "M_UNSUPPORTED_FROM_ROWS",
+                        f"Table.FromRows row has {len(row)} values but only "
+                        f"{width} columns are declared",
+                        source=self._source_name,
+                        line=tok.line,
+                        column=tok.column,
+                    )
+                )
+            padded.append(tuple(row) + (None,) * (width - len(row)))
+        return LiteralTableStep(op="literal_table", columns=columns, rows=tuple(padded))
 
     def _parse_column_ref(self) -> ColumnRefExpr:
         self._expect("OP", "[")

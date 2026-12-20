@@ -30,7 +30,9 @@ from rosettabular.ir.etl_ir import (
     JoinKind,
     JoinStep,
     LiteralExpr,
+    LiteralTableStep,
     RenameColumnsStep,
+    ReplaceTextStep,
     SelectColumnsStep,
     SortStep,
     SourceStep,
@@ -102,7 +104,11 @@ _SIMPLE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 def _escape_string(value: str) -> str:
-    return '"' + value.replace('"', '""') + '"'
+    # Escape '#(' first so literal text like "#(lf)" survives a roundtrip, then
+    # control characters as M escape sequences, then double quotes.
+    escaped = value.replace("#(", "#(#)(")
+    escaped = escaped.replace("\r", "#(cr)").replace("\n", "#(lf)").replace("\t", "#(tab)")
+    return '"' + escaped.replace('"', '""') + '"'
 
 
 def _format_ident(name: str) -> str:
@@ -198,7 +204,22 @@ def _emit_pipeline_let(pipeline: EtlPipeline, indent: str = "    ") -> str:
     prev_step = ""
     for idx, step in enumerate(pipeline.steps, start=1):
         step_name = f"Step{idx}"
-        if isinstance(step, SourceStep):
+        if isinstance(step, LiteralTableStep):
+            if idx != 1:
+                raise EmitError(
+                    make_diagnostic(
+                        "M_EMIT_LITERAL_TABLE_ERROR",
+                        "LiteralTableStep must be the first step of a pipeline",
+                    )
+                )
+            rows_str = ", ".join(
+                "{" + ", ".join(_emit_expr(LiteralExpr(value=v)) for v in row) + "}"
+                for row in step.rows
+            )
+            rhs = f"Table.FromRows({{{rows_str}}}, {_format_string_list(step.columns)})"
+            bindings.append(f"{indent}{step_name} = {rhs}")
+            prev_step = step_name
+        elif isinstance(step, SourceStep):
             if step.format == "parquet":
                 rhs = f"Parquet.Document(File.Contents({_escape_string(step.path)}))"
             elif step.format == "csv":
@@ -318,11 +339,26 @@ def _emit_pipeline_let(pipeline: EtlPipeline, indent: str = "    ") -> str:
             )
             bindings.append(f"{indent}{step_name} = {rhs}")
             prev_step = step_name
+        elif isinstance(step, ReplaceTextStep):
+            rhs = (
+                f"Table.ReplaceValue({prev_step}, {_escape_string(step.old)}, "
+                f"{_escape_string(step.new)}, Replacer.ReplaceText, "
+                f"{_format_string_list(step.columns)})"
+            )
+            bindings.append(f"{indent}{step_name} = {rhs}")
+            prev_step = step_name
         elif isinstance(step, ConcatStep):
             items = ", ".join(_format_ident(p) for p in step.pipelines)
             rhs = f"Table.Combine({{{items}}})"
             bindings.append(f"{indent}{step_name} = {rhs}")
             prev_step = step_name
+        else:
+            raise EmitError(
+                make_diagnostic(
+                    "M_EMIT_STEP_ERROR",
+                    f"Unsupported ETL step type '{type(step).__name__}'",
+                )
+            )
 
     body = ",\n".join(bindings)
     return f"let\n{body}\nin\n{indent}{prev_step}"
