@@ -7,6 +7,7 @@ import base64
 import json
 import zlib
 from pathlib import Path
+from typing import cast
 
 import polars as pl
 import pytest
@@ -422,9 +423,9 @@ def test_m_cloud_source_dedicated_diagnostic() -> None:
 
     # Unknown (non-cloud) source functions keep the generic syntax error.
     unknown_m = 'let\n    Source = Excel.Workbook(Foo.Contents("x"), null, true)\nin\n    Source\n'
-    with pytest.raises(ParseError) as exc:
+    with pytest.raises(ParseError) as exc_parse:
         parse_m(unknown_m, source_name="unknown.m")
-    assert exc.value.diagnostic.code == "M_SYNTAX_ERROR"
+    assert exc_parse.value.diagnostic.code == "M_SYNTAX_ERROR"
 
 
 def _make_embedded_blob(payload: object) -> str:
@@ -467,7 +468,7 @@ def test_m_table_from_rows_literal_form_roundtrip() -> None:
     assert ir3 == ir1
     ns: dict[str, object] = {}
     exec(compile(polars_code, "<lit>", "exec"), ns)
-    df = ns["main"].collect()  # type: ignore[union-attr]
+    df = cast(pl.LazyFrame, ns["main"]).collect()
     assert df.to_dict(as_series=False) == {
         "id": [1, 2, -5],
         "name": ["a", "b", "c\nd"],
@@ -603,7 +604,7 @@ def test_m_replace_text_roundtrip() -> None:
     assert emit_polars(ir3) == polars_code
     ns: dict[str, object] = {}
     exec(compile(polars_code, "<rt>", "exec"), ns)
-    df = ns["main"].collect()  # type: ignore[union-attr]
+    df = cast(pl.LazyFrame, ns["main"]).collect()
     assert df["Month"].to_list() == ["January", "June"]
     assert df["ID"].to_list() == [7, 12]
 
