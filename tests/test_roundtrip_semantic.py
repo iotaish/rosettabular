@@ -207,3 +207,75 @@ relationship bad_rel
     assert malloy_exc.value.diagnostic.code == "MALLOY_UNSUPPORTED_CLAUSE"
     assert malloy_exc.value.diagnostic.span is not None
     assert malloy_exc.value.diagnostic.span.line == 2
+
+
+def test_roundtrip_semantic_expanded_syntax_is_not_null_and_idempotency(tmp_path: Path) -> None:
+    import datetime as dt
+
+    sales_path = tmp_path / "sales_ext.parquet"
+    pl.DataFrame(
+        {
+            "order_id": [1, None, 3],
+            "region": [" East ", "west", "North"],
+            "order_date": [dt.date(2026, 1, 5), dt.date(2026, 6, 15), dt.date(2026, 12, 25)],
+            "amount": [150.0, 60.0, 10.0],
+        }
+    ).write_parquet(sales_path)
+
+    tmdl_source = f"""
+table sales
+\tcolumn order_id
+\t\tdataType: int64
+\tcolumn region
+\t\tdataType: string
+\tcolumn order_date
+\t\tdataType: date
+\tcolumn amount
+\t\tdataType: double
+\tcolumn bucket = SWITCH(TRUE(), sales[amount] >= 100, "High", sales[amount] >= 50, "Mid", "Low")
+\tcolumn is_missing_order = ISBLANK(sales[order_id])
+\tcolumn has_order = NOT(ISBLANK(sales[order_id]))
+\tcolumn reg_upper = UPPER(TRIM(sales[region]))
+\tcolumn reg_lower = LOWER(sales[region])
+\tcolumn reg_tag = CONCATENATE(sales[region], "_x")
+\tcolumn yr = YEAR(sales[order_date])
+\tcolumn mo = MONTH(sales[order_date])
+\tcolumn dy = DAY(sales[order_date])
+\tmeasure order_count = COUNT(sales[order_id])
+\tmeasure active_orders = CALCULATE(COUNT(sales[order_id]), KEEPFILTERS(NOT(ISBLANK(sales[order_id]))))
+\tpartition sales_part = m
+\t\tmode: import
+\t\tsource =
+\t\t\tlet
+\t\t\t\tSource = Parquet.Document(File.Contents("{sales_path}"))
+\t\t\tin
+\t\t\t\tSource
+"""
+    ir1 = parse_tmdl(tmdl_source, source_name="ext.tmdl")
+    malloy_code = emit_malloy(ir1)
+    assert "is not null" in malloy_code
+    assert "!= null" not in malloy_code
+
+    sql = compile_malloy(
+        malloy_code,
+        query=(
+            "sales -> { group_by: bucket is_missing_order has_order "
+            "reg_upper reg_lower reg_tag yr mo dy "
+            "aggregate: order_count active_orders }"
+        ),
+        workdir=tmp_path,
+    )
+    assert "SELECT" in sql.upper()
+
+    ir2 = parse_malloy(malloy_code, source_name="ext.malloy")
+    assert ir2 == ir1
+    assert emit_malloy(ir2) == malloy_code
+
+    tmdl_code = emit_tmdl(ir2)
+    ir3 = parse_tmdl(tmdl_code, source_name="ext2.tmdl")
+    assert ir3 == ir1
+    assert emit_tmdl(ir3) == tmdl_code
+
+    # Legacy `!= null` syntax still parses into identical canonical IR.
+    legacy_malloy = malloy_code.replace("is not null", "!= null")
+    assert parse_malloy(legacy_malloy, source_name="legacy.malloy") == ir1
