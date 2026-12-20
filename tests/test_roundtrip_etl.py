@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import ast
+import base64
+import json
+import zlib
 from pathlib import Path
+from typing import cast
 
 import polars as pl
 import pytest
@@ -11,7 +15,17 @@ import pytest
 from rosettabular.emitters.m_emitter import emit_m
 from rosettabular.emitters.polars_emitter import emit_polars
 from rosettabular.ir.diagnostics import ParseError, UnsupportedSemanticsError
-from rosettabular.ir.etl_ir import JoinStep, SourceStep
+from rosettabular.ir.etl_ir import (
+    AddColumnStep,
+    CastColumnsStep,
+    DropColumnsStep,
+    FilterRowsStep,
+    JoinStep,
+    LiteralExpr,
+    LiteralTableStep,
+    ReplaceTextStep,
+    SourceStep,
+)
 from rosettabular.parsers.m_parser import parse_m
 from rosettabular.parsers.polars_parser import parse_polars
 
@@ -268,3 +282,369 @@ in
     assert df["yr"].to_list() == [2026, 2026, 2026]
     assert df["mo"].to_list() == [1, 2, 3]
     assert df["dy"].to_list() == [15, 20, 5]
+
+
+def test_m_string_escape_sequences_roundtrip() -> None:
+    m_source = (
+        "let\n"
+        '    Source = Parquet.Document(File.Contents("data/a.parquet")),\n'
+        '    Added = Table.AddColumn(Source, "note", each "line1#(lf)line2#(cr)#(tab)#(#)(lf)end"),\n'
+        '    Filled = Table.ReplaceValue(Added, null, "x#(lf)y", Replacer.ReplaceValue, {"note"})\n'
+        "in\n"
+        "    Filled\n"
+    )
+    ir1 = parse_m(m_source, source_name="esc.m")
+    added = ir1.pipelines[0].steps[1]
+    assert isinstance(added, AddColumnStep)
+    assert isinstance(added.expr, LiteralExpr)
+    assert added.expr.value == "line1\nline2\r\t#(lf)end"
+
+    m_code1 = emit_m(ir1)
+    assert "#(lf)" in m_code1
+    assert "#(cr)" in m_code1
+    assert "#(tab)" in m_code1
+    assert "#(#)(lf)" in m_code1  # literal "#(lf)" text is re-escaped
+    ir2 = parse_m(m_code1, source_name="esc2.m")
+    assert ir2 == ir1
+    assert emit_m(ir2) == m_code1  # text idempotency
+
+    # Polars roundtrip preserves the decoded control characters.
+    polars_code = emit_polars(ir1)
+    ast.parse(polars_code)
+    ir3 = parse_polars(polars_code, source_name="esc.py")
+    assert ir3 == ir1
+
+    # Unknown escape sequences are rejected with a precise diagnostic.
+    bad_m = 'let\n    Source = Parquet.Document(File.Contents("a#(xx)b.parquet"))\nin\n    Source\n'
+    with pytest.raises(ParseError) as exc:
+        parse_m(bad_m, source_name="bad.m")
+    assert exc.value.diagnostic.code == "M_UNKNOWN_ESCAPE"
+
+
+def test_m_source_navigation_and_promote_headers_reference_roundtrip() -> None:
+    m_source = (
+        "let\n"
+        '    Source = Excel.Workbook(File.Contents("C:\\data\\Backorders2.xlsx"), null, true),\n'
+        '    #"bank-full2_Sheet" = Source{[Item="Backorders",Kind="Sheet"]}[Data],\n'
+        '    #"Promoted Headers" = Table.PromoteHeaders(#"bank-full2_Sheet", [PromoteAllScalars=true]),\n'
+        '    #"Changed Type" = Table.TransformColumnTypes(#"Promoted Headers",{{"Col", type number}, {"Name", type text}}),\n'
+        '    #"Removed Columns" = Table.RemoveColumns(#"Changed Type",{"Col"}),\n'
+        '    #"Filtered Rows" = Table.SelectRows(#"Removed Columns", each true)\n'
+        "in\n"
+        '    #"Filtered Rows"\n'
+    )
+    ir1 = parse_m(m_source, source_name="nav.m")
+    steps = ir1.pipelines[0].steps
+    assert len(steps) == 4
+    source = steps[0]
+    assert isinstance(source, SourceStep)
+    assert source.format == "excel"
+    assert source.sheet == "Backorders"
+    assert isinstance(steps[1], CastColumnsStep)
+    assert isinstance(steps[2], DropColumnsStep)
+    filter_step = steps[3]
+    assert isinstance(filter_step, FilterRowsStep)
+    assert isinstance(filter_step.predicate, LiteralExpr)
+    assert filter_step.predicate.value is True
+
+    # M text roundtrip + idempotency.
+    m_code1 = emit_m(ir1)
+    ir2 = parse_m(m_code1, source_name="nav2.m")
+    assert ir2 == ir1
+    assert emit_m(ir2) == m_code1
+
+    # Polars roundtrip.
+    polars_code = emit_polars(ir1)
+    ast.parse(polars_code)
+    ir3 = parse_polars(polars_code, source_name="nav.py")
+    assert ir3 == ir1
+
+
+def test_m_source_navigation_unsupported_forms() -> None:
+    # Navigation on a non-source binding.
+    bad1 = (
+        "let\n"
+        '    Source = Parquet.Document(File.Contents("a.parquet")),\n'
+        '    Nav = Source{[Item="X",Kind="Sheet"]}[Data]\n'
+        "in\n"
+        "    Nav\n"
+    )
+    with pytest.raises(UnsupportedSemanticsError) as exc:
+        parse_m(bad1, source_name="bad1.m")
+    assert exc.value.diagnostic.code == "M_UNSUPPORTED_NAVIGATION"
+
+    # Index-form navigation.
+    bad2 = (
+        "let\n"
+        '    Source = Excel.Workbook(File.Contents("a.xlsx"), null, true),\n'
+        "    Nav = Source{0}[Data]\n"
+        "in\n"
+        "    Nav\n"
+    )
+    with pytest.raises(UnsupportedSemanticsError) as exc:
+        parse_m(bad2, source_name="bad2.m")
+    assert exc.value.diagnostic.code == "M_UNSUPPORTED_NAVIGATION"
+
+    # PromoteHeaders on a non-source reference.
+    bad3 = (
+        "let\n"
+        '    Source = Parquet.Document(File.Contents("a.parquet")),\n'
+        '    Sel = Table.SelectColumns(Source, {"a"}),\n'
+        "    Promoted = Table.PromoteHeaders(Sel, [PromoteAllScalars=true])\n"
+        "in\n"
+        "    Promoted\n"
+    )
+    with pytest.raises(UnsupportedSemanticsError) as exc:
+        parse_m(bad3, source_name="bad3.m")
+    assert exc.value.diagnostic.code == "M_UNSUPPORTED_PROMOTE_HEADERS"
+
+
+def test_m_cloud_source_dedicated_diagnostic() -> None:
+    # Cloud source nested inside Excel.Workbook (real-world Risk table pattern).
+    cloud_m = (
+        "let\n"
+        '    Source = Excel.Workbook(AzureStorage.BlobContents("https://example.blob.core.windows.net/demo.xlsx"), null, true),\n'
+        '    Sheet1_Sheet = Source{[Item="Sheet1",Kind="Sheet"]}[Data]\n'
+        "in\n"
+        "    Sheet1_Sheet\n"
+    )
+    with pytest.raises(UnsupportedSemanticsError) as exc:
+        parse_m(cloud_m, source_name="cloud.m")
+    assert exc.value.diagnostic.code == "M_UNSUPPORTED_CLOUD_SOURCE"
+    assert "download the data manually" in exc.value.diagnostic.message
+    assert exc.value.diagnostic.span is not None
+    assert exc.value.diagnostic.span.line == 2
+
+    # Cloud source as a direct binding RHS.
+    direct_m = 'let\n    Source = Web.Contents("https://example.com/data")\nin\n    Source\n'
+    with pytest.raises(UnsupportedSemanticsError) as exc:
+        parse_m(direct_m, source_name="cloud2.m")
+    assert exc.value.diagnostic.code == "M_UNSUPPORTED_CLOUD_SOURCE"
+
+    # Unknown (non-cloud) source functions keep the generic syntax error.
+    unknown_m = 'let\n    Source = Excel.Workbook(Foo.Contents("x"), null, true)\nin\n    Source\n'
+    with pytest.raises(ParseError) as exc_parse:
+        parse_m(unknown_m, source_name="unknown.m")
+    assert exc_parse.value.diagnostic.code == "M_SYNTAX_ERROR"
+
+
+def _make_embedded_blob(payload: object) -> str:
+    """Build a Power BI embedded-table blob: raw-deflate(json) then base64."""
+    raw = json.dumps(payload).encode("utf-8")
+    compressor = zlib.compressobj(wbits=-15)
+    compressed = compressor.compress(raw) + compressor.flush()
+    return base64.b64encode(compressed).decode("ascii")
+
+
+def test_m_table_from_rows_literal_form_roundtrip() -> None:
+    m_source = (
+        "let\n"
+        '    Source = Table.FromRows({{1, "a", true}, {2, "b", false}, {-5, "c#(lf)d", null}}, '
+        '{"id", "name", "flag"}, type table [id = Int64.Type, name = type text, flag = type logical]),\n'
+        '    #"Changed Type" = Table.TransformColumnTypes(Source,{{"id", Int64.Type}})\n'
+        "in\n"
+        '    #"Changed Type"\n'
+    )
+    ir1 = parse_m(m_source, source_name="lit.m")
+    steps = ir1.pipelines[0].steps
+    assert len(steps) == 2
+    literal = steps[0]
+    assert isinstance(literal, LiteralTableStep)
+    assert literal.columns == ("id", "name", "flag")
+    assert literal.rows == ((1, "a", True), (2, "b", False), (-5, "c\nd", None))
+
+    # M text roundtrip + idempotency (canonical literal form).
+    m_code1 = emit_m(ir1)
+    assert 'Table.FromRows({{1, "a", true}, {2, "b", false}, {-5, "c#(lf)d", null}}' in m_code1
+    ir2 = parse_m(m_code1, source_name="lit2.m")
+    assert ir2 == ir1
+    assert emit_m(ir2) == m_code1
+
+    # Polars roundtrip + execution.
+    polars_code = emit_polars(ir1)
+    ast.parse(polars_code)
+    assert "pl.LazyFrame(" in polars_code
+    ir3 = parse_polars(polars_code, source_name="lit.py")
+    assert ir3 == ir1
+    ns: dict[str, object] = {}
+    exec(compile(polars_code, "<lit>", "exec"), ns)
+    df = cast(pl.LazyFrame, ns["main"]).collect()
+    assert df.to_dict(as_series=False) == {
+        "id": [1, 2, -5],
+        "name": ["a", "b", "c\nd"],
+        "flag": [True, False, None],
+    }
+
+
+def test_m_table_from_rows_embedded_form_roundtrip() -> None:
+    blob = _make_embedded_blob([["7", "January"], ["8", "February"], ["9", "June\nJune"]])
+    m_source = (
+        "let\n"
+        f'    Source = Table.FromRows(Json.Document(Binary.Decompress(Binary.FromText("{blob}", BinaryEncoding.Base64), Compression.Deflate)), let _t = ((type text) meta [Serialized.Text = true]) in type table [ID = _t, Month = _t]),\n'
+        '    #"Changed Type" = Table.TransformColumnTypes(Source,{{"ID", Int64.Type}, {"Month", type text}})\n'
+        "in\n"
+        '    #"Changed Type"\n'
+    )
+    ir1 = parse_m(m_source, source_name="emb.m")
+    steps = ir1.pipelines[0].steps
+    assert len(steps) == 2
+    literal = steps[0]
+    assert isinstance(literal, LiteralTableStep)
+    assert literal.columns == ("ID", "Month")
+    assert literal.rows == (("7", "January"), ("8", "February"), ("9", "June\nJune"))
+
+    # M text roundtrip + idempotency (emitted as canonical literal form).
+    m_code1 = emit_m(ir1)
+    assert "Binary.FromText" not in m_code1
+    assert "Table.FromRows(" in m_code1
+    ir2 = parse_m(m_code1, source_name="emb2.m")
+    assert ir2 == ir1
+    assert emit_m(ir2) == m_code1
+
+    # Polars roundtrip.
+    polars_code = emit_polars(ir1)
+    ast.parse(polars_code)
+    ir3 = parse_polars(polars_code, source_name="emb.py")
+    assert ir3 == ir1
+    assert emit_polars(ir3) == polars_code
+
+
+def test_m_table_from_rows_embedded_record_form() -> None:
+    # JSON records (objects) are read in declared column order.
+    blob = _make_embedded_blob([{"b": 2, "a": 1}, {"b": 4, "a": 3}])
+    m_source = (
+        "let\n"
+        f'    Source = Table.FromRows(Json.Document(Binary.Decompress(Binary.FromText("{blob}", BinaryEncoding.Base64), Compression.Deflate)), type table [a = _t, b = _t])\n'
+        "in\n"
+        "    Source\n"
+    )
+    ir1 = parse_m(m_source, source_name="rec.m")
+    literal = ir1.pipelines[0].steps[0]
+    assert isinstance(literal, LiteralTableStep)
+    assert literal.columns == ("a", "b")
+    assert literal.rows == ((1, 2), (3, 4))
+
+
+def test_m_table_from_rows_unsupported_forms() -> None:
+    # FromRows must be the first step of the pipeline.
+    not_first = (
+        "let\n"
+        '    Source = Parquet.Document(File.Contents("a.parquet")),\n'
+        '    T = Table.FromRows({{1}}, {"id"})\n'
+        "in\n"
+        "    T\n"
+    )
+    with pytest.raises(UnsupportedSemanticsError) as exc:
+        parse_m(not_first, source_name="nf.m")
+    assert exc.value.diagnostic.code == "M_UNSUPPORTED_FROM_ROWS"
+
+    # Row wider than the declared columns.
+    wide = 'let\n    Source = Table.FromRows({{1, 2}}, {"id"})\nin\n    Source\n'
+    with pytest.raises(UnsupportedSemanticsError) as exc:
+        parse_m(wide, source_name="wide.m")
+    assert exc.value.diagnostic.code == "M_UNSUPPORTED_FROM_ROWS"
+
+    # Invalid base64 payload.
+    bad_b64 = (
+        "let\n"
+        '    Source = Table.FromRows(Json.Document(Binary.Decompress(Binary.FromText("!!!", BinaryEncoding.Base64), Compression.Deflate)), type table [a = _t])\n'
+        "in\n"
+        "    Source\n"
+    )
+    with pytest.raises(UnsupportedSemanticsError) as exc:
+        parse_m(bad_b64, source_name="b64.m")
+    assert exc.value.diagnostic.code == "M_INVALID_EMBEDDED_TABLE"
+
+    # Valid base64/deflate but non-scalar JSON values.
+    bad_json = _make_embedded_blob([[["nested"]]])
+    nested = (
+        "let\n"
+        f'    Source = Table.FromRows(Json.Document(Binary.Decompress(Binary.FromText("{bad_json}", BinaryEncoding.Base64), Compression.Deflate)), type table [a = _t])\n'
+        "in\n"
+        "    Source\n"
+    )
+    with pytest.raises(UnsupportedSemanticsError) as exc:
+        parse_m(nested, source_name="nested.m")
+    assert exc.value.diagnostic.code == "M_INVALID_EMBEDDED_TABLE"
+
+
+def test_m_replace_text_roundtrip() -> None:
+    m_source = (
+        "let\n"
+        '    Source = Table.FromRows({{"7", "January"}, {"12", "June#(lf)June"}}, {"ID", "Month"}),\n'
+        '    #"Changed Type" = Table.TransformColumnTypes(Source,{{"ID", Int64.Type}, {"Month", type text}}),\n'
+        '    #"Replaced Value" = Table.ReplaceValue(#"Changed Type","June#(lf)June","June",Replacer.ReplaceText,{"Month"})\n'
+        "in\n"
+        '    #"Replaced Value"\n'
+    )
+    ir1 = parse_m(m_source, source_name="rt.m")
+    steps = ir1.pipelines[0].steps
+    assert len(steps) == 3
+    replace = steps[2]
+    assert isinstance(replace, ReplaceTextStep)
+    assert replace.columns == ("Month",)
+    assert replace.old == "June\nJune"
+    assert replace.new == "June"
+
+    # M text roundtrip + idempotency.
+    m_code1 = emit_m(ir1)
+    assert "Replacer.ReplaceText" in m_code1
+    assert '"June#(lf)June"' in m_code1
+    ir2 = parse_m(m_code1, source_name="rt2.m")
+    assert ir2 == ir1
+    assert emit_m(ir2) == m_code1
+
+    # Polars roundtrip + execution.
+    polars_code = emit_polars(ir1)
+    ast.parse(polars_code)
+    assert ".str.replace_all(" in polars_code
+    assert "literal=True" in polars_code
+    ir3 = parse_polars(polars_code, source_name="rt.py")
+    assert ir3 == ir1
+    assert emit_polars(ir3) == polars_code
+    ns: dict[str, object] = {}
+    exec(compile(polars_code, "<rt>", "exec"), ns)
+    df = cast(pl.LazyFrame, ns["main"]).collect()
+    assert df["Month"].to_list() == ["January", "June"]
+    assert df["ID"].to_list() == [7, 12]
+
+
+def test_m_replace_text_multi_column_and_errors() -> None:
+    multi = (
+        "let\n"
+        '    Source = Table.FromRows({{"a#b", "c#d"}}, {"x", "y"}),\n'
+        '    R = Table.ReplaceValue(Source, "#", "", Replacer.ReplaceText, {"x", "y"})\n'
+        "in\n"
+        "    R\n"
+    )
+    ir1 = parse_m(multi, source_name="multi.m")
+    replace = ir1.pipelines[0].steps[1]
+    assert isinstance(replace, ReplaceTextStep)
+    assert replace.columns == ("x", "y")
+    polars_code = emit_polars(ir1)
+    ir2 = parse_polars(polars_code, source_name="multi.py")
+    assert ir2 == ir1
+
+    # ReplaceText with a non-string old value is rejected.
+    bad_old = (
+        "let\n"
+        '    Source = Table.FromRows({{1}}, {"id"}),\n'
+        '    R = Table.ReplaceValue(Source, 1, 2, Replacer.ReplaceText, {"id"})\n'
+        "in\n"
+        "    R\n"
+    )
+    with pytest.raises(UnsupportedSemanticsError) as exc:
+        parse_m(bad_old, source_name="badold.m")
+    assert exc.value.diagnostic.code == "M_UNSUPPORTED_REPLACE_VALUE"
+
+    # Unknown replacer keeps the dedicated diagnostic.
+    bad_replacer = (
+        "let\n"
+        '    Source = Table.FromRows({{1}}, {"id"}),\n'
+        '    R = Table.ReplaceValue(Source, null, 0, Replacer.ReplaceAnything, {"id"})\n'
+        "in\n"
+        "    R\n"
+    )
+    with pytest.raises(UnsupportedSemanticsError) as exc:
+        parse_m(bad_replacer, source_name="badrep.m")
+    assert exc.value.diagnostic.code == "M_UNSUPPORTED_REPLACER"
