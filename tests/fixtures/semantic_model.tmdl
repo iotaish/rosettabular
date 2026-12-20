@@ -1,0 +1,56 @@
+table products
+	column product_id
+		dataType: int64
+		isKey
+	column product_name
+		dataType: string
+	column category
+		dataType: string
+	column unit_cost
+		dataType: double
+	partition products_part = m
+		mode: import
+		source =
+			let
+				Source = Parquet.Document(File.Contents("tests/fixtures/products.parquet"))
+			in
+				Source
+
+table sales
+	column order_id
+		dataType: int64
+	column product_id
+		dataType: int64
+	column region
+		dataType: string
+	column quantity
+		dataType: int64
+	column unit_price
+		dataType: double
+	column amount
+		dataType: double
+	column tier = IF(sales[amount] >= 100, "High", "Low")
+	measure total_amount = SUM(sales[amount])
+	measure avg_amount = AVERAGE(sales[amount])
+	measure min_amount = MIN(sales[amount])
+	measure max_amount = MAX(sales[amount])
+	measure order_count = COUNT(sales[order_id])
+	measure distinct_products = DISTINCTCOUNT(sales[product_id])
+	measure avg_unit_revenue = DIVIDE(SUM(sales[amount]), SUM(sales[quantity]))
+	measure avg_unit_revenue_zero = DIVIDE(SUM(sales[amount]), SUM(sales[quantity]), 0)
+	measure east_sales = CALCULATE(SUM(sales[amount]), KEEPFILTERS(sales[region] = "East"))
+	measure east_books_sales = CALCULATE(SUM(sales[amount]), KEEPFILTERS(sales[region] = "East"), KEEPFILTERS(products[category] = "Books"))
+	measure east_order_count = CALCULATE(COUNT(sales[order_id]), KEEPFILTERS(sales[region] = "East"))
+	measure net_plus_tax = ([total_amount] * 1.1)
+	partition sales_part = m
+		mode: import
+		source =
+			let
+				Source = Parquet.Document(File.Contents("tests/fixtures/sales.parquet"))
+			in
+				Source
+
+relationship sales_to_products
+	fromColumn: sales.product_id
+	toColumn: products.product_id
+	crossFilteringBehavior: oneDirection
