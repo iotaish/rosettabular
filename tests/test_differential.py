@@ -324,3 +324,82 @@ def test_cli_end_to_end(tmp_path: Path) -> None:
     )
     assert r_bad.exit_code != 0
     assert "DAX_UNSUPPORTED_ALL" in r_bad.output
+
+
+def test_differential_semantic_switch_isblank_string_date(tmp_path: Path) -> None:
+    import datetime as dt
+
+    sales_pq = tmp_path / "sales_v3.parquet"
+    sales_df = pl.DataFrame(
+        {
+            "order_id": [1, None, 3, 4],
+            "region": [" east ", "west", "EAST", "West"],
+            "order_date": [
+                dt.date(2025, 11, 1),
+                dt.date(2026, 2, 10),
+                dt.date(2026, 3, 5),
+                dt.date(2025, 12, 20),
+            ],
+            "amount": [150.0, 60.0, 20.0, 120.0],
+        }
+    )
+    sales_df.write_parquet(sales_pq)
+
+    tmdl_source = f"""
+table sales
+\tcolumn order_id
+\t\tdataType: int64
+\tcolumn region
+\t\tdataType: string
+\tcolumn order_date
+\t\tdataType: date
+\tcolumn amount
+\t\tdataType: double
+\tcolumn bucket = SWITCH(TRUE(), sales[amount] >= 100, "High", sales[amount] >= 50, "Mid", "Low")
+\tcolumn is_missing = ISBLANK(sales[order_id])
+\tcolumn reg_norm = UPPER(TRIM(sales[region]))
+\tcolumn yr = YEAR(sales[order_date])
+\tmeasure total_amount = SUM(sales[amount])
+\tmeasure order_count = COUNT(sales[order_id])
+\tpartition sales_part = m
+\t\tmode: import
+\t\tsource =
+\t\t\tlet
+\t\t\t\tSource = Parquet.Document(File.Contents("{sales_pq}"))
+\t\t\tin
+\t\t\t\tSource
+"""
+    sem_ir = parse_tmdl(tmdl_source, source_name="v3.tmdl")
+    malloy_code = emit_malloy(sem_ir)
+    sql = compile_malloy(
+        malloy_code,
+        query="sales -> { group_by: bucket is_missing reg_norm yr aggregate: total_amount order_count }",
+        workdir=tmp_path,
+    )
+    malloy_rows = _duckdb_rows(sql)
+
+    polars_df = (
+        sales_df.with_columns(
+            [
+                pl.when(pl.col("amount") >= 100)
+                .then(pl.lit("High"))
+                .when(pl.col("amount") >= 50)
+                .then(pl.lit("Mid"))
+                .otherwise(pl.lit("Low"))
+                .alias("bucket"),
+                pl.col("order_id").is_null().alias("is_missing"),
+                pl.col("region").str.strip_chars().str.to_uppercase().alias("reg_norm"),
+                pl.col("order_date").dt.year().cast(pl.Int64).alias("yr"),
+            ]
+        )
+        .group_by(["bucket", "is_missing", "reg_norm", "yr"])
+        .agg(
+            [
+                pl.col("amount").sum().alias("total_amount"),
+                pl.col("order_id").count().alias("order_count"),
+            ]
+        )
+    )
+    _assert_rows_match(
+        malloy_rows, polars_df.to_dicts(), ("bucket", "is_missing", "reg_norm", "yr")
+    )

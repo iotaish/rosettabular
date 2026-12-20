@@ -10,16 +10,22 @@ from rosettabular.ir.etl_ir import (
     CastColumnsStep,
     CastExpr,
     ColumnRefExpr,
+    ConcatStep,
     DataType,
+    DistinctStep,
+    DropColumnsStep,
     EtlExpr,
     EtlIR,
     EtlPipeline,
+    FillNullStep,
     FilterRowsStep,
+    FuncCallExpr,
     GroupByStep,
     IfExpr,
     IsNullExpr,
     JoinStep,
     LiteralExpr,
+    RenameColumnsStep,
     SelectColumnsStep,
     SortStep,
     SourceStep,
@@ -76,6 +82,27 @@ def _emit_expr(expr: EtlExpr) -> str:
     if isinstance(expr, IsNullExpr):
         method = "is_not_null" if expr.negated else "is_null"
         return f"{_emit_expr(expr.expr)}.{method}()"
+    if isinstance(expr, FuncCallExpr):
+        if expr.func == "concat":
+            args_str = ", ".join(_emit_expr(a) for a in expr.args)
+            return f"pl.concat_str([{args_str}])"
+        if len(expr.args) != 1:
+            raise EmitError(
+                make_diagnostic(
+                    "POLARS_EMIT_FUNC_ERROR",
+                    f"Function '{expr.func}' expects 1 argument, got {len(expr.args)}",
+                )
+            )
+        arg_expr = _emit_expr(expr.args[0])
+        method_map = {
+            "upper": ".str.to_uppercase()",
+            "lower": ".str.to_lowercase()",
+            "trim": ".str.strip_chars()",
+            "year": ".dt.year()",
+            "month": ".dt.month()",
+            "day": ".dt.day()",
+        }
+        return f"{arg_expr}{method_map[expr.func]}"
     raise EmitError(make_diagnostic("POLARS_EMIT_EXPR_ERROR", f"Unsupported expression: {expr!r}"))
 
 
@@ -99,6 +126,10 @@ def _topo_sort_pipelines(pipelines: tuple[EtlPipeline, ...]) -> list[EtlPipeline
         for step in pipeline.steps:
             if isinstance(step, JoinStep) and step.right_pipeline in by_name:
                 visit(by_name[step.right_pipeline])
+            elif isinstance(step, ConcatStep):
+                for dep_name in step.pipelines:
+                    if dep_name in by_name:
+                        visit(by_name[dep_name])
         visiting.remove(pipeline.name)
         visited.add(pipeline.name)
         result.append(pipeline)
@@ -109,21 +140,24 @@ def _topo_sort_pipelines(pipelines: tuple[EtlPipeline, ...]) -> list[EtlPipeline
 
 
 def _emit_pipeline(pipeline: EtlPipeline) -> str:
-    if not pipeline.steps or not isinstance(pipeline.steps[0], SourceStep):
+    if not pipeline.steps or not isinstance(pipeline.steps[0], (SourceStep, ConcatStep)):
         raise EmitError(
             make_diagnostic(
                 "POLARS_EMIT_SOURCE_ERROR",
-                f"Pipeline '{pipeline.name}' must start with a SourceStep",
+                f"Pipeline '{pipeline.name}' must start with a SourceStep or ConcatStep",
             )
         )
-    source = pipeline.steps[0]
-    if source.format == "parquet":
-        lines = [f"pl.scan_parquet({source.path!r})"]
-    elif source.format == "csv":
-        lines = [f"pl.scan_csv({source.path!r})"]
+    first = pipeline.steps[0]
+    if isinstance(first, ConcatStep):
+        items = ", ".join(first.pipelines)
+        lines = [f"pl.concat([{items}])"]
+    elif first.format == "parquet":
+        lines = [f"pl.scan_parquet({first.path!r})"]
+    elif first.format == "csv":
+        lines = [f"pl.scan_csv({first.path!r})"]
     else:
-        sheet = source.sheet or "Sheet1"
-        lines = [f"pl.read_excel({source.path!r}, sheet_name={sheet!r}).lazy()"]
+        sheet = first.sheet or "Sheet1"
+        lines = [f"pl.read_excel({first.path!r}, sheet_name={sheet!r}).lazy()"]
 
     for step in pipeline.steps[1:]:
         if isinstance(step, SelectColumnsStep):
@@ -166,6 +200,19 @@ def _emit_pipeline(pipeline: EtlPipeline) -> str:
             cols = [k.column for k in step.by]
             desc = [k.descending for k in step.by]
             lines.append(f".sort({cols!r}, descending={desc!r})")
+        elif isinstance(step, RenameColumnsStep):
+            mapping = ", ".join(f"{r.old_name!r}: {r.new_name!r}" for r in step.mapping)
+            lines.append(f".rename({{{mapping}}})")
+        elif isinstance(step, DropColumnsStep):
+            lines.append(f".drop({list(step.columns)!r})")
+        elif isinstance(step, DistinctStep):
+            if step.columns is None:
+                lines.append(".unique()")
+            else:
+                lines.append(f".unique(subset={list(step.columns)!r})")
+        elif isinstance(step, FillNullStep):
+            exprs = ", ".join(f"pl.col({col!r}).fill_null({step.value!r})" for col in step.columns)
+            lines.append(f".with_columns([{exprs}])")
 
     chain = "\n    ".join(lines)
     return f"{pipeline.name} = (\n    {chain}\n)"

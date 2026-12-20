@@ -15,18 +15,27 @@ from rosettabular.ir.etl_ir import (
     CastExpr,
     ColumnCast,
     ColumnRefExpr,
+    ColumnRename,
+    ConcatStep,
     DataType,
+    DistinctStep,
+    DropColumnsStep,
     EtlExpr,
+    EtlFuncName,
     EtlIR,
     EtlPipeline,
     EtlStep,
+    FillNullStep,
     FilterRowsStep,
+    FuncCallExpr,
     GroupByStep,
     IfExpr,
     IsNullExpr,
     JoinKind,
     JoinStep,
     LiteralExpr,
+    LiteralValue,
+    RenameColumnsStep,
     SelectColumnsStep,
     SortKey,
     SortStep,
@@ -199,6 +208,12 @@ class _PolarsParser:
                 idx += 1
             elif method == "sort":
                 steps.append(self._parse_sort(call))
+            elif method == "rename":
+                steps.append(self._parse_rename(call))
+            elif method == "drop":
+                steps.append(self._parse_drop(call))
+            elif method == "unique":
+                steps.append(self._parse_unique(call))
             else:
                 raise self._err_unsupported(
                     "POLARS_UNSUPPORTED_METHOD",
@@ -208,7 +223,24 @@ class _PolarsParser:
             idx += 1
         return tuple(steps)
 
-    def _parse_source(self, call: ast.Call) -> SourceStep:
+    def _parse_source(self, call: ast.Call) -> SourceStep | ConcatStep:
+        if self._is_pl_attr(call.func, "concat"):
+            if len(call.args) != 1 or not isinstance(call.args[0], (ast.List, ast.Tuple)):
+                raise self._err_parse(
+                    "POLARS_INVALID_CONCAT",
+                    "pl.concat(...) requires a list of pipeline names",
+                    call,
+                )
+            names: list[str] = []
+            for el in call.args[0].elts:
+                if not isinstance(el, ast.Name):
+                    raise self._err_unsupported(
+                        "POLARS_UNSUPPORTED_CONCAT_ITEM",
+                        "pl.concat(...) items must be pipeline variable names",
+                        el,
+                    )
+                names.append(el.id)
+            return ConcatStep(op="concat", pipelines=tuple(names))
         if self._is_pl_attr(call.func, "scan_parquet"):
             path = (
                 self._extract_str(call.args[0])
@@ -320,6 +352,54 @@ class _PolarsParser:
                 raw_exprs.extend(arg.elts)
             else:
                 raw_exprs.append(arg)
+
+        # Recognize fill_null-only with_columns calls (with or without matching alias).
+        fill_cols: list[str] = []
+        fill_val: LiteralValue | None = None
+        fill_val_set = False
+        all_fill_null = bool(raw_exprs) and not call.keywords
+        if all_fill_null:
+            for raw in raw_exprs:
+                target_name: str | None = None
+                expr_node = raw
+                if (
+                    isinstance(raw, ast.Call)
+                    and isinstance(raw.func, ast.Attribute)
+                    and raw.func.attr == "alias"
+                    and len(raw.args) == 1
+                ):
+                    target_name = self._extract_str(raw.args[0])
+                    expr_node = raw.func.value
+                if (
+                    isinstance(expr_node, ast.Call)
+                    and isinstance(expr_node.func, ast.Attribute)
+                    and expr_node.func.attr == "fill_null"
+                    and len(expr_node.args) == 1
+                    and isinstance(expr_node.func.value, ast.Call)
+                    and self._is_pl_attr(expr_node.func.value.func, "col")
+                    and len(expr_node.func.value.args) == 1
+                ):
+                    col_name = self._extract_str(expr_node.func.value.args[0])
+                    if target_name is not None and target_name != col_name:
+                        all_fill_null = False
+                        break
+                    val_expr = self._parse_expr(expr_node.args[0])
+                    if not isinstance(val_expr, LiteralExpr):
+                        all_fill_null = False
+                        break
+                    if not fill_val_set:
+                        fill_val = val_expr.value
+                        fill_val_set = True
+                    elif type(val_expr.value) is not type(fill_val) or val_expr.value != fill_val:
+                        all_fill_null = False
+                        break
+                    fill_cols.append(col_name)
+                else:
+                    all_fill_null = False
+                    break
+        if all_fill_null and fill_cols:
+            return [FillNullStep(op="fill_null", columns=tuple(fill_cols), value=fill_val)]
+
         for raw in raw_exprs:
             if (
                 isinstance(raw, ast.Call)
@@ -521,6 +601,43 @@ class _PolarsParser:
             ),
         )
 
+    def _parse_rename(self, call: ast.Call) -> RenameColumnsStep:
+        if len(call.args) != 1 or not isinstance(call.args[0], ast.Dict):
+            raise self._err_unsupported(
+                "POLARS_UNSUPPORTED_RENAME",
+                "rename(...) requires a dict literal mapping old names to new names",
+                call,
+            )
+        pairs: list[ColumnRename] = []
+        for k_node, v_node in zip(call.args[0].keys, call.args[0].values, strict=True):
+            if k_node is None:
+                raise self._err_unsupported(
+                    "POLARS_UNSUPPORTED_RENAME", "Dict unpacking in rename is unsupported", call
+                )
+            pairs.append(
+                ColumnRename(
+                    old_name=self._extract_str(k_node),
+                    new_name=self._extract_str(v_node),
+                )
+            )
+        return RenameColumnsStep(op="rename", mapping=tuple(pairs))
+
+    def _parse_drop(self, call: ast.Call) -> DropColumnsStep:
+        if len(call.args) == 1 and isinstance(call.args[0], (ast.List, ast.Tuple)):
+            cols = self._extract_str_list(call.args[0])
+        else:
+            cols = tuple(self._extract_str(a) for a in call.args)
+        return DropColumnsStep(op="drop", columns=cols)
+
+    def _parse_unique(self, call: ast.Call) -> DistinctStep:
+        cols: tuple[str, ...] | None = None
+        if call.args:
+            cols = self._extract_str_list(call.args[0])
+        for kw in call.keywords:
+            if kw.arg == "subset":
+                cols = self._extract_str_list(kw.value)
+        return DistinctStep(op="distinct", columns=cols)
+
     def _parse_pl_col(self, node: ast.expr) -> ColumnRefExpr:
         if (
             isinstance(node, ast.Call)
@@ -545,8 +662,45 @@ class _PolarsParser:
                 return ColumnRefExpr(kind="column", name=self._extract_str(node.args[0]))
             if self._is_pl_attr(node.func, "lit") and len(node.args) == 1:
                 return self._parse_expr(node.args[0])
+            if self._is_pl_attr(node.func, "concat_str") and len(node.args) == 1:
+                arg0 = node.args[0]
+                if not isinstance(arg0, (ast.List, ast.Tuple)):
+                    raise self._err_parse(
+                        "POLARS_INVALID_CONCAT_STR",
+                        "pl.concat_str(...) requires a list of expressions",
+                        node,
+                    )
+                return FuncCallExpr(
+                    kind="func_call",
+                    func="concat",
+                    args=tuple(self._parse_expr(el) for el in arg0.elts),
+                )
             if isinstance(node.func, ast.Attribute):
                 method = node.func.attr
+                if isinstance(node.func.value, ast.Attribute) and not node.args:
+                    ns_attr = node.func.value.attr
+                    str_map: dict[str, EtlFuncName] = {
+                        "to_uppercase": "upper",
+                        "to_lowercase": "lower",
+                        "strip_chars": "trim",
+                    }
+                    dt_map: dict[str, EtlFuncName] = {
+                        "year": "year",
+                        "month": "month",
+                        "day": "day",
+                    }
+                    if ns_attr == "str" and method in str_map:
+                        return FuncCallExpr(
+                            kind="func_call",
+                            func=str_map[method],
+                            args=(self._parse_expr(node.func.value.value),),
+                        )
+                    if ns_attr == "dt" and method in dt_map:
+                        return FuncCallExpr(
+                            kind="func_call",
+                            func=dt_map[method],
+                            args=(self._parse_expr(node.func.value.value),),
+                        )
                 if method == "is_null" and not node.args:
                     return IsNullExpr(
                         kind="is_null", expr=self._parse_expr(node.func.value), negated=False

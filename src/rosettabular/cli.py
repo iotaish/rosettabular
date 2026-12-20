@@ -9,11 +9,15 @@ from typing import Annotated, Literal
 
 import typer
 
+from rosettabular import __version__
 from rosettabular.emitters import compile_malloy, emit_m, emit_malloy, emit_polars, emit_tmdl
 from rosettabular.io import excel_to_parquet as convert_excel_to_parquet
 from rosettabular.ir import DataType, EmitError, ProjectIR, RosettabularError, make_diagnostic
 from rosettabular.parsers import parse_m, parse_malloy, parse_polars, parse_tmdl
 from rosettabular.projects import (
+    audit_project,
+    detect_project_format,
+    format_audit_report,
     read_excel_project,
     read_pbip_project,
     read_pbit,
@@ -260,29 +264,34 @@ def validate_cmd(
         typer.echo(f"Valid Malloy model: {input_path}")
 
 
+def _version_callback(value: bool) -> None:
+    if value:
+        typer.echo(f"rosettabular {__version__}")
+        raise typer.Exit()
+
+
+@app.callback()
+def main_callback(
+    version: Annotated[
+        bool,
+        typer.Option(
+            "--version",
+            "-V",
+            help="Show rosettabular version and exit.",
+            callback=_version_callback,
+            is_eager=True,
+        ),
+    ] = False,
+) -> None:
+    """Bidirectional transpiler CLI."""
+    _ = version
+
+
 def _detect_project_format(input_path: Path) -> ProjectFormat:
-    if input_path.is_dir():
-        if list(input_path.glob("*.pbip")) or list(input_path.glob("*.SemanticModel")):
-            return "pbip"
-        if (input_path / "pyproject.toml").exists() or (
-            input_path / "semantic" / "model.malloy"
-        ).exists():
-            return "python"
-        raise typer.BadParameter(
-            f"Cannot detect project format for directory '{input_path}'. Pass --from explicitly."
-        )
-    suffix = input_path.suffix.lower()
-    if suffix == ".xlsx":
-        return "excel"
-    if suffix == ".pbip":
-        return "pbip"
-    if suffix == ".pbit":
-        return "pbit"
-    if suffix == ".pbix":
-        return "pbix"
-    raise typer.BadParameter(
-        f"Cannot detect project format for '{input_path}'. Pass --from explicitly."
-    )
+    try:
+        return detect_project_format(input_path)
+    except ValueError as exc:
+        raise typer.BadParameter(f"{exc} Pass --from explicitly.") from exc
 
 
 @app.command("project")
@@ -351,6 +360,46 @@ def project_cmd(
         raise typer.Exit(code=1) from exc
 
     typer.echo(str(written))
+
+
+@app.command("audit")
+def audit_cmd(
+    input_path: Annotated[
+        Path,
+        typer.Option("--input", "-i", help="Source project file or directory path to audit."),
+    ],
+    source_format: Annotated[
+        ProjectFormat | None,
+        typer.Option(
+            "--from",
+            help="Source project format (excel, pbip, pbit, pbix, python). Auto-detected when omitted.",
+        ),
+    ] = None,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Output structured JSON report."),
+    ] = False,
+    output_path: Annotated[
+        Path | None,
+        typer.Option("--output", "-o", help="Optional output file path (defaults to stdout)."),
+    ] = None,
+) -> None:
+    """Audit safe-subset migration coverage without aborting on unsupported constructs."""
+    if not input_path.exists():
+        typer.echo(f"Error: input path not found: {input_path}", err=True)
+        raise typer.Exit(code=1)
+
+    resolved_from = (
+        source_format if source_format is not None else _detect_project_format(input_path)
+    )
+    try:
+        report = audit_project(input_path, source_format=resolved_from)
+    except RosettabularError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from exc
+
+    text = report.model_dump_json(indent=2) + "\n" if as_json else format_audit_report(report)
+    _write_output(text, output_path)
 
 
 if __name__ == "__main__":

@@ -172,3 +172,99 @@ df = pl.scan_parquet("a.parquet").map_batches(lambda x: x)
         parse_polars("df = pl.scan_parquet(", source_name="syn.py")
     assert syn_exc.value.diagnostic.span is not None
     assert syn_exc.value.diagnostic.span.line == 1
+
+
+def test_roundtrip_etl_expanded_ops_funcs_and_idempotency(tmp_path: Path) -> None:
+    import datetime as dt
+
+    a_pq = tmp_path / "a.parquet"
+    b_pq = tmp_path / "b.parquet"
+    pl.DataFrame(
+        {
+            "id": [1, 1, 2],
+            "name": [" alice ", " alice ", "bob"],
+            "score": [10, 10, None],
+            "dt_col": [dt.date(2026, 1, 15), dt.date(2026, 1, 15), dt.date(2026, 2, 20)],
+            "extra": ["x", "x", "y"],
+        }
+    ).write_parquet(a_pq)
+    pl.DataFrame(
+        {
+            "id": [3],
+            "name": ["Carol"],
+            "score": [30],
+            "dt_col": [dt.date(2026, 3, 5)],
+            "extra": ["z"],
+        }
+    ).write_parquet(b_pq)
+
+    m_source = f"""
+section Section1;
+
+shared part_a = let
+    Source = Parquet.Document(File.Contents("{a_pq}"))
+in
+    Source;
+
+shared part_b = let
+    Source = Parquet.Document(File.Contents("{b_pq}"))
+in
+    Source;
+
+shared merged = let
+    Combined = Table.Combine({{part_a, part_b}}),
+    Dropped = Table.RemoveColumns(Combined, {{"extra"}}),
+    Deduped = Table.Distinct(Dropped, {{"id", "name"}}),
+    Filled = Table.ReplaceValue(Deduped, null, 0, Replacer.ReplaceValue, {{"score"}}),
+    Renamed = Table.RenameColumns(Filled, {{{{"name", "raw_name"}}}}),
+    Uppered = Table.AddColumn(Renamed, "upper_name", each Text.Upper(Text.Trim([raw_name]))),
+    Lowered = Table.AddColumn(Uppered, "lower_name", each Text.Lower([upper_name])),
+    JoinedTxt = Table.AddColumn(Lowered, "label", each Text.Combine({{[lower_name], "_ok"}})),
+    YearCol = Table.AddColumn(JoinedTxt, "yr", each Date.Year([dt_col])),
+    MonthCol = Table.AddColumn(YearCol, "mo", each Date.Month([dt_col])),
+    DayCol = Table.AddColumn(MonthCol, "dy", each Date.Day([dt_col])),
+    Sorted = Table.Sort(DayCol, {{{{"id", Order.Ascending}}}})
+in
+    Sorted;
+"""
+    ir1 = parse_m(m_source, source_name="expanded.m")
+    polars_code = emit_polars(ir1)
+    ast.parse(polars_code)
+
+    ir2 = parse_polars(polars_code, source_name="expanded.py")
+    assert ir2 == ir1
+
+    # Text idempotency on both emitters: emit(parse(emit(ir))) == emit(ir)
+    polars_code2 = emit_polars(ir2)
+    assert polars_code2 == polars_code
+
+    m_code1 = emit_m(ir2)
+    ir3 = parse_m(m_code1, source_name="expanded2.m")
+    assert ir3 == ir1
+    assert emit_m(ir3) == m_code1
+
+    # Verify emitted Polars code actually executes and computes expected values.
+    ns: dict[str, object] = {}
+    exec(compile(polars_code, "<expanded>", "exec"), ns)
+    lazy_merged = ns["merged"]
+    assert isinstance(lazy_merged, pl.LazyFrame)
+    df = lazy_merged.collect()
+    assert df.columns == [
+        "id",
+        "raw_name",
+        "score",
+        "dt_col",
+        "upper_name",
+        "lower_name",
+        "label",
+        "yr",
+        "mo",
+        "dy",
+    ]
+    assert df["id"].to_list() == [1, 2, 3]
+    assert df["score"].to_list() == [10, 0, 30]
+    assert df["upper_name"].to_list() == ["ALICE", "BOB", "CAROL"]
+    assert df["label"].to_list() == ["alice_ok", "bob_ok", "carol_ok"]
+    assert df["yr"].to_list() == [2026, 2026, 2026]
+    assert df["mo"].to_list() == [1, 2, 3]
+    assert df["dy"].to_list() == [15, 20, 5]

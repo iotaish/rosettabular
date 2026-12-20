@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from rosettabular.ir.etl_ir import BinaryOp, DataType, LiteralValue, UnaryOp
 
 SemanticAggFunc = Literal["sum", "avg", "count", "distinct_count", "min", "max"]
+SemanticFuncName = Literal["upper", "lower", "trim", "concat", "year", "month", "day"]
 Cardinality = Literal["many_to_one"]
 
 
@@ -115,6 +116,45 @@ class FilteredExpr(BaseModel):
     filters: tuple[SemanticExpr, ...]
 
 
+class SemanticIsNullExpr(BaseModel):
+    """Null / blank check expression (optionally negated)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    kind: Literal["is_null"] = "is_null"
+    expr: SemanticExpr
+    negated: bool = False
+
+
+class SwitchCase(BaseModel):
+    """Single condition/result branch inside a SwitchExpr."""
+
+    model_config = ConfigDict(frozen=True)
+
+    condition: SemanticExpr
+    result: SemanticExpr
+
+
+class SwitchExpr(BaseModel):
+    """Multi-branch conditional corresponding to DAX ``SWITCH`` and chained Malloy ``pick``."""
+
+    model_config = ConfigDict(frozen=True)
+
+    kind: Literal["switch"] = "switch"
+    cases: tuple[SwitchCase, ...]
+    default: SemanticExpr
+
+
+class SemanticFuncExpr(BaseModel):
+    """Safe-subset scalar string or date function call."""
+
+    model_config = ConfigDict(frozen=True)
+
+    kind: Literal["func_call"] = "func_call"
+    func: SemanticFuncName
+    args: tuple[SemanticExpr, ...]
+
+
 SemanticExpr = Annotated[
     ColumnExpr
     | MeasureRefExpr
@@ -124,7 +164,10 @@ SemanticExpr = Annotated[
     | SemanticUnaryExpr
     | DivideExpr
     | SemanticIfExpr
-    | FilteredExpr,
+    | FilteredExpr
+    | SemanticIsNullExpr
+    | SwitchExpr
+    | SemanticFuncExpr,
     Field(discriminator="kind"),
 ]
 
@@ -133,6 +176,10 @@ SemanticUnaryExpr.model_rebuild()
 DivideExpr.model_rebuild()
 SemanticIfExpr.model_rebuild()
 FilteredExpr.model_rebuild()
+SemanticIsNullExpr.model_rebuild()
+SwitchCase.model_rebuild()
+SwitchExpr.model_rebuild()
+SemanticFuncExpr.model_rebuild()
 
 
 class ColumnIR(BaseModel):

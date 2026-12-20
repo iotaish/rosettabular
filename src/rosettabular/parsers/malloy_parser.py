@@ -21,10 +21,15 @@ from rosettabular.ir.semantic_ir import (
     SemanticAggFunc,
     SemanticBinaryExpr,
     SemanticExpr,
+    SemanticFuncExpr,
+    SemanticFuncName,
     SemanticIfExpr,
     SemanticIR,
+    SemanticIsNullExpr,
     SemanticLiteralExpr,
     SemanticUnaryExpr,
+    SwitchCase,
+    SwitchExpr,
     TableIR,
 )
 
@@ -286,18 +291,17 @@ class _MalloyExprParser:
                 conds.append(self._parse_or())
             self._expect("OP", "}")
 
-            # Symmetric decode of non-null count(): count() { where: col != null [, ...] }
+            # Symmetric decode of non-null count(): count() { where: col is not null [, ...] }
+            # (also accepts legacy `col != null`).
             if (
                 isinstance(expr, AggExpr)
                 and expr.func == "count"
                 and expr.column is None
-                and isinstance(conds[0], SemanticBinaryExpr)
-                and conds[0].op == "ne"
-                and isinstance(conds[0].left, ColumnExpr)
-                and isinstance(conds[0].right, SemanticLiteralExpr)
-                and conds[0].right.value is None
+                and isinstance(conds[0], SemanticIsNullExpr)
+                and conds[0].negated
+                and isinstance(conds[0].expr, ColumnExpr)
             ):
-                base = AggExpr(kind="agg", func="count", column=conds[0].left)
+                base = AggExpr(kind="agg", func="count", column=conds[0].expr)
                 remaining = conds[1:]
                 if not remaining:
                     return base
@@ -307,25 +311,33 @@ class _MalloyExprParser:
 
     def _parse_pick_or_expr(self) -> SemanticExpr:
         if self._match("KEYWORD", "pick"):
-            then_expr = self._parse_or()
-            self._expect("KEYWORD", "when")
-            cond = self._parse_or()
+            cases: list[SwitchCase] = []
+            while True:
+                then_expr = self._parse_or()
+                self._expect("KEYWORD", "when")
+                cond = self._parse_or()
+                cases.append(SwitchCase(condition=cond, result=then_expr))
+                if not self._match("KEYWORD", "pick"):
+                    break
             self._expect("KEYWORD", "else")
             else_expr = self._parse_or()
+            if len(cases) >= 2:
+                return SwitchExpr(kind="switch", cases=tuple(cases), default=else_expr)
+            only = cases[0]
             # Recover DivideExpr emitted as: pick <alt_or_null> when <denom> = 0 else <num> / <denom>
             if (
-                isinstance(cond, SemanticBinaryExpr)
-                and cond.op == "eq"
-                and isinstance(cond.right, SemanticLiteralExpr)
-                and type(cond.right.value) is int
-                and cond.right.value == 0
+                isinstance(only.condition, SemanticBinaryExpr)
+                and only.condition.op == "eq"
+                and isinstance(only.condition.right, SemanticLiteralExpr)
+                and type(only.condition.right.value) is int
+                and only.condition.right.value == 0
                 and isinstance(else_expr, SemanticBinaryExpr)
                 and else_expr.op == "div"
-                and else_expr.right == cond.left
+                and else_expr.right == only.condition.left
             ):
                 alt: SemanticExpr | None = None
-                if not (isinstance(then_expr, SemanticLiteralExpr) and then_expr.value is None):
-                    alt = then_expr
+                if not (isinstance(only.result, SemanticLiteralExpr) and only.result.value is None):
+                    alt = only.result
                 return DivideExpr(
                     kind="divide",
                     numerator=else_expr.left,
@@ -334,8 +346,8 @@ class _MalloyExprParser:
                 )
             return SemanticIfExpr(
                 kind="if",
-                condition=cond,
-                then_expr=then_expr,
+                condition=only.condition,
+                then_expr=only.result,
                 else_expr=else_expr,
             )
         return self._parse_or()
@@ -361,6 +373,10 @@ class _MalloyExprParser:
 
     def _parse_comparison(self) -> SemanticExpr:
         left = self._parse_additive()
+        if self._match("KEYWORD", "is"):
+            negated = self._match("KEYWORD", "not")
+            self._expect("KEYWORD", "null")
+            return SemanticIsNullExpr(kind="is_null", expr=left, negated=negated)
         op_map: dict[str, BinaryOp] = {
             "=": "eq",
             "!=": "ne",
@@ -373,7 +389,14 @@ class _MalloyExprParser:
         if tok.kind == "OP" and tok.value in op_map:
             self._advance()
             right = self._parse_additive()
-            return SemanticBinaryExpr(kind="binary", op=op_map[tok.value], left=left, right=right)
+            op = op_map[tok.value]
+            if (
+                op in {"eq", "ne"}
+                and isinstance(right, SemanticLiteralExpr)
+                and right.value is None
+            ):
+                return SemanticIsNullExpr(kind="is_null", expr=left, negated=(op == "ne"))
+            return SemanticBinaryExpr(kind="binary", op=op, left=left, right=right)
         return left
 
     def _parse_additive(self) -> SemanticExpr:
@@ -485,6 +508,21 @@ class _MalloyExprParser:
             col = self._parse_column_ref(func_tok)
             self._expect("OP", ")")
             return AggExpr(kind="agg", func=agg_map[func], column=col)
+        scalar_map: dict[str, SemanticFuncName] = {
+            "upper": "upper",
+            "lower": "lower",
+            "trim": "trim",
+            "concat": "concat",
+            "year": "year",
+            "month": "month",
+            "day": "day",
+        }
+        if func in scalar_map:
+            args: list[SemanticExpr] = [self._parse_pick_or_expr()]
+            while self._match("OP", ","):
+                args.append(self._parse_pick_or_expr())
+            self._expect("OP", ")")
+            return SemanticFuncExpr(kind="func_call", func=scalar_map[func], args=tuple(args))
         raise UnsupportedSemanticsError(
             make_diagnostic(
                 "MALLOY_UNSUPPORTED_FUNCTION",
