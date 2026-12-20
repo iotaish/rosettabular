@@ -294,14 +294,16 @@ def emit_excel_aggregate_formula(
     return f"={body}"
 
 
-def _emit_etl_expr(expr: EtlExpr) -> str:
+def _emit_etl_expr(expr: EtlExpr, table_name: str) -> str:
     if isinstance(expr, ColumnRefExpr):
         if not EXCEL_COLUMN_NAME_RE.match(expr.name):
             raise _unsupported(
                 "EXCEL_EMIT_UNSAFE_NAME",
                 f"Column name '{expr.name}' requires escaping outside the formula safe subset",
             )
-        return f"[@{expr.name}]"
+        # Fully-qualified this-row form: accepted by both Excel and LibreOffice
+        # (the [@Column] shorthand is not understood by LibreOffice).
+        return f"{table_name}[[#This Row],[{expr.name}]]"
     if isinstance(expr, LiteralExpr):
         return _emit_literal_value(expr.value)
     if isinstance(expr, BinaryExpr):
@@ -310,8 +312,8 @@ def _emit_etl_expr(expr: EtlExpr) -> str:
                 "EXCEL_EMIT_UNSUPPORTED_OP",
                 f"Logical operator '{expr.op}' has no safe-subset Excel formula form",
             )
-        left = _emit_etl_expr(expr.left)
-        right = _emit_etl_expr(expr.right)
+        left = _emit_etl_expr(expr.left, table_name)
+        right = _emit_etl_expr(expr.right, table_name)
         return f"({left} {_OP_EMIT[expr.op]} {right})"
     if isinstance(expr, UnaryExpr):
         if expr.op != "neg":
@@ -319,11 +321,11 @@ def _emit_etl_expr(expr: EtlExpr) -> str:
                 "EXCEL_EMIT_UNSUPPORTED_OP",
                 "Logical NOT has no safe-subset Excel formula form",
             )
-        return f"(-{_emit_etl_expr(expr.operand)})"
+        return f"(-{_emit_etl_expr(expr.operand, table_name)})"
     if isinstance(expr, IfExpr):
-        condition = _emit_etl_expr(expr.condition)
-        then_expr = _emit_etl_expr(expr.then_expr)
-        else_expr = _emit_etl_expr(expr.else_expr)
+        condition = _emit_etl_expr(expr.condition, table_name)
+        then_expr = _emit_etl_expr(expr.then_expr, table_name)
+        else_expr = _emit_etl_expr(expr.else_expr, table_name)
         return f"IF({condition}, {then_expr}, {else_expr})"
     raise _unsupported(
         "EXCEL_EMIT_UNSUPPORTED_EXPR",
@@ -343,4 +345,4 @@ def emit_excel_row_formula(expr: EtlExpr, *, table_name: str) -> str:
             "EXCEL_EMIT_UNSAFE_NAME",
             f"Table name '{table_name}' is not a valid Excel table name for structured references",
         )
-    return f"={_emit_etl_expr(expr)}"
+    return f"={_emit_etl_expr(expr, table_name)}"

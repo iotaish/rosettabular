@@ -14,9 +14,11 @@ from rosettabular.ir import (
     ColumnExpr,
     ColumnRefExpr,
     DataType,
+    DivideExpr,
     FilteredExpr,
     IfExpr,
     LiteralExpr,
+    MeasureRefExpr,
     SemanticBinaryExpr,
     SemanticIfExpr,
     SemanticLiteralExpr,
@@ -268,13 +270,12 @@ def test_emit_row_exact_strings() -> None:
         else_expr=LiteralExpr(value="Low"),
     )
     assert (
-        emit_excel_row_formula(expr, table_name="sales") == '=IF(([@amount] >= 100), "High", "Low")'
+        emit_excel_row_formula(expr, table_name="sales")
+        == '=IF((sales[[#This Row],[amount]] >= 100), "High", "Low")'
     )
 
 
 def test_emit_unsupported_expressions_raise() -> None:
-    from rosettabular.ir import DivideExpr, MeasureRefExpr
-
     with pytest.raises(UnsupportedSemanticsError):
         emit_excel_aggregate_formula(
             DivideExpr(

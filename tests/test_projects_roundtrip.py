@@ -404,7 +404,7 @@ def test_excel_python_excel_roundtrip_with_summary_and_mashup(tmp_path: Path) ->
     # DivideExpr (DAX DIVIDE semantics) is outside the formula subset -> static fallback.
     assert summary_map[("sales", "avg_unit_revenue")] == pytest.approx(350.0 / 6.0)
     # ETL AddColumnStep is written as a calculated-column formula cell.
-    assert sales_net_amount == "=([@amount] * 1.1)"
+    assert sales_net_amount == "=(sales[[#This Row],[amount]] * 1.1)"
     fallback_notes = [d for d in write_notes if d.code == "EXCEL_MEASURE_STATIC_FALLBACK"]
     assert len(fallback_notes) == 1
     assert "avg_unit_revenue" in fallback_notes[0].message
