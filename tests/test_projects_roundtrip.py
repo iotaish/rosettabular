@@ -622,3 +622,42 @@ def test_cli_project_command_end_to_end(tmp_path: Path) -> None:
     )
     assert r_pbix_err.exit_code != 0
     assert "PBIX_WRITE_UNSUPPORTED" in r_pbix_err.output
+
+
+def test_python_project_with_spaced_table_names_roundtrip(tmp_path: Path) -> None:
+    """Real-world table names containing spaces must yield runnable Python projects."""
+    df = pl.DataFrame(
+        {
+            "order_id": [101, 102, 103],
+            "amount": [120.0, 50.0, 180.0],
+        }
+    )
+    bundle = ProjectBundle(
+        ir=ProjectIR(name="supply_chain", etl=EtlIR(), semantic=SemanticIR()),
+        data_tables={"Supply Analytics": df},
+    )
+
+    py_dir = tmp_path / "py_proj"
+    write_python_project(bundle, py_dir)
+
+    pipeline_py = (py_dir / "etl" / "pipeline.py").read_text(encoding="utf-8")
+    # Previously this produced invalid Python ("Supply Analytics = (...");
+    # it must now parse, execute, and roundtrip through the registry.
+    ast.parse(pipeline_py)
+    assert "_rosettabular_pipeline_names" in pipeline_py
+    assert (py_dir / "data" / "Supply Analytics.parquet").exists()
+
+    proc = subprocess.run(
+        [sys.executable, str(py_dir / "main.py")],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "[ETL]" in proc.stdout
+    assert "[DuckDB] Supply Analytics.parquet: 3 rows" in proc.stdout
+
+    loaded_py = read_python_project(py_dir)
+    assert [p.name for p in loaded_py.ir.etl.pipelines] == ["Supply Analytics"]
+    assert set(loaded_py.data_tables.keys()) == {"Supply Analytics"}
+    assert loaded_py.data_tables["Supply Analytics"].shape == df.shape
