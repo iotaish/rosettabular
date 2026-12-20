@@ -608,7 +608,8 @@ def test_cli_project_command_end_to_end(tmp_path: Path) -> None:
     assert r4.exit_code == 0, r4.output
     assert (py_from_xlsx / "data" / "sales.parquet").exists()
 
-    r_pbix_err = runner.invoke(
+    pbix_out = tmp_path / "out.pbix"
+    r_pbix = runner.invoke(
         app,
         [
             "project",
@@ -617,11 +618,23 @@ def test_cli_project_command_end_to_end(tmp_path: Path) -> None:
             "--to",
             "pbix",
             "--output",
-            str(tmp_path / "nope.pbix"),
+            str(pbix_out),
         ],
     )
-    assert r_pbix_err.exit_code != 0
-    assert "PBIX_WRITE_UNSUPPORTED" in r_pbix_err.output
+    # .pbix writing goes through the optional pbix-mcp extra (installed in dev).
+    # Environments without the extra get a PBIX_WRITE_DEPS_MISSING diagnostic.
+    if r_pbix.exit_code != 0:
+        assert "PBIX_WRITE_DEPS_MISSING" in r_pbix.output
+    else:
+        assert pbix_out.exists()
+        pbixray = pytest.importorskip("pbixray")
+        model = pbixray.PBIXRay(str(pbix_out))
+        try:
+            assert set(model.schema["TableName"].unique()) >= {"sales"}
+        finally:
+            close_fn = getattr(model, "close", None)
+            if callable(close_fn):
+                close_fn()
 
 
 def test_python_project_with_spaced_table_names_roundtrip(tmp_path: Path) -> None:
