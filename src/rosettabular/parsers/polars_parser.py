@@ -34,6 +34,7 @@ from rosettabular.ir.etl_ir import (
     JoinKind,
     JoinStep,
     LiteralExpr,
+    LiteralTableStep,
     LiteralValue,
     RenameColumnsStep,
     SelectColumnsStep,
@@ -158,7 +159,8 @@ class _PolarsParser:
         if not calls:
             raise self._err_unsupported(
                 "POLARS_UNSUPPORTED_EXPR",
-                "Expected a Polars method chain starting from pl.scan_parquet/scan_csv/read_excel",
+                "Expected a Polars method chain starting from "
+                "pl.scan_parquet/scan_csv/read_excel/LazyFrame",
                 expr,
             )
 
@@ -223,7 +225,7 @@ class _PolarsParser:
             idx += 1
         return tuple(steps)
 
-    def _parse_source(self, call: ast.Call) -> SourceStep | ConcatStep:
+    def _parse_source(self, call: ast.Call) -> SourceStep | LiteralTableStep | ConcatStep:
         if self._is_pl_attr(call.func, "concat"):
             if len(call.args) != 1 or not isinstance(call.args[0], (ast.List, ast.Tuple)):
                 raise self._err_parse(
@@ -266,10 +268,74 @@ class _PolarsParser:
                 if kw.arg == "sheet_name":
                     sheet = self._extract_str(kw.value)
             return SourceStep(op="source", format="excel", path=path, sheet=sheet)
+        if self._is_pl_attr(call.func, "LazyFrame"):
+            return self._parse_literal_frame(call)
         raise self._err_unsupported(
             "POLARS_UNSUPPORTED_SOURCE",
-            "Pipeline must begin with pl.scan_parquet(...), pl.scan_csv(...), or pl.read_excel(...)",
+            "Pipeline must begin with pl.scan_parquet(...), pl.scan_csv(...), "
+            "pl.read_excel(...), or pl.LazyFrame({...})",
             call,
+        )
+
+    def _parse_literal_frame(self, call: ast.Call) -> LiteralTableStep:
+        """Parse a ``pl.LazyFrame({'col': [v, ...], ...})`` pipeline head."""
+        if len(call.args) != 1 or not isinstance(call.args[0], ast.Dict):
+            raise self._err_unsupported(
+                "POLARS_UNSUPPORTED_LITERAL_TABLE",
+                "pl.LazyFrame(...) head requires a single dict literal "
+                "mapping column names to lists of literal values",
+                call,
+            )
+        columns: list[str] = []
+        col_values: list[list[LiteralValue]] = []
+        for k_node, v_node in zip(call.args[0].keys, call.args[0].values, strict=True):
+            if k_node is None:
+                raise self._err_unsupported(
+                    "POLARS_UNSUPPORTED_LITERAL_TABLE",
+                    "Dict unpacking in pl.LazyFrame is unsupported",
+                    call,
+                )
+            columns.append(self._extract_str(k_node))
+            if not isinstance(v_node, (ast.List, ast.Tuple)):
+                raise self._err_unsupported(
+                    "POLARS_UNSUPPORTED_LITERAL_TABLE",
+                    "pl.LazyFrame dict values must be lists of literal values",
+                    v_node,
+                )
+            col_values.append([self._parse_literal_const(el) for el in v_node.elts])
+        lengths = {len(v) for v in col_values}
+        if len(lengths) > 1:
+            raise self._err_parse(
+                "POLARS_LITERAL_TABLE_LENGTH_MISMATCH",
+                "pl.LazyFrame column lists must all have the same length",
+                call,
+            )
+        row_count = lengths.pop() if lengths else 0
+        rows = tuple(tuple(col_values[c][r] for c in range(len(columns))) for r in range(row_count))
+        return LiteralTableStep(op="literal_table", columns=tuple(columns), rows=rows)
+
+    def _parse_literal_const(self, node: ast.expr) -> LiteralValue:
+        if isinstance(node, ast.Constant):
+            val = node.value
+            if val is None or isinstance(val, bool | int | float | str):
+                return val
+            raise self._err_unsupported(
+                "POLARS_UNSUPPORTED_LITERAL",
+                f"Unsupported literal value {val!r}",
+                node,
+            )
+        if (
+            isinstance(node, ast.UnaryOp)
+            and isinstance(node.op, ast.USub)
+            and isinstance(node.operand, ast.Constant)
+            and isinstance(node.operand.value, int | float)
+            and not isinstance(node.operand.value, bool)
+        ):
+            return -node.operand.value
+        raise self._err_unsupported(
+            "POLARS_UNSUPPORTED_LITERAL",
+            "Expected a scalar literal (null/boolean/number/string)",
+            node,
         )
 
     def _extract_str(self, node: ast.expr) -> str:

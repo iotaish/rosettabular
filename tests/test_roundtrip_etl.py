@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import ast
+import base64
+import json
+import zlib
 from pathlib import Path
 
 import polars as pl
@@ -18,6 +21,7 @@ from rosettabular.ir.etl_ir import (
     FilterRowsStep,
     JoinStep,
     LiteralExpr,
+    LiteralTableStep,
     SourceStep,
 )
 from rosettabular.parsers.m_parser import parse_m
@@ -420,3 +424,143 @@ def test_m_cloud_source_dedicated_diagnostic() -> None:
     with pytest.raises(ParseError) as exc:
         parse_m(unknown_m, source_name="unknown.m")
     assert exc.value.diagnostic.code == "M_SYNTAX_ERROR"
+
+
+def _make_embedded_blob(payload: object) -> str:
+    """Build a Power BI embedded-table blob: raw-deflate(json) then base64."""
+    raw = json.dumps(payload).encode("utf-8")
+    compressor = zlib.compressobj(wbits=-15)
+    compressed = compressor.compress(raw) + compressor.flush()
+    return base64.b64encode(compressed).decode("ascii")
+
+
+def test_m_table_from_rows_literal_form_roundtrip() -> None:
+    m_source = (
+        "let\n"
+        '    Source = Table.FromRows({{1, "a", true}, {2, "b", false}, {-5, "c#(lf)d", null}}, '
+        '{"id", "name", "flag"}, type table [id = Int64.Type, name = type text, flag = type logical]),\n'
+        '    #"Changed Type" = Table.TransformColumnTypes(Source,{{"id", Int64.Type}})\n'
+        "in\n"
+        '    #"Changed Type"\n'
+    )
+    ir1 = parse_m(m_source, source_name="lit.m")
+    steps = ir1.pipelines[0].steps
+    assert len(steps) == 2
+    literal = steps[0]
+    assert isinstance(literal, LiteralTableStep)
+    assert literal.columns == ("id", "name", "flag")
+    assert literal.rows == ((1, "a", True), (2, "b", False), (-5, "c\nd", None))
+
+    # M text roundtrip + idempotency (canonical literal form).
+    m_code1 = emit_m(ir1)
+    assert 'Table.FromRows({{1, "a", true}, {2, "b", false}, {-5, "c#(lf)d", null}}' in m_code1
+    ir2 = parse_m(m_code1, source_name="lit2.m")
+    assert ir2 == ir1
+    assert emit_m(ir2) == m_code1
+
+    # Polars roundtrip + execution.
+    polars_code = emit_polars(ir1)
+    ast.parse(polars_code)
+    assert "pl.LazyFrame(" in polars_code
+    ir3 = parse_polars(polars_code, source_name="lit.py")
+    assert ir3 == ir1
+    ns: dict[str, object] = {}
+    exec(compile(polars_code, "<lit>", "exec"), ns)
+    df = ns["main"].collect()  # type: ignore[union-attr]
+    assert df.to_dict(as_series=False) == {
+        "id": [1, 2, -5],
+        "name": ["a", "b", "c\nd"],
+        "flag": [True, False, None],
+    }
+
+
+def test_m_table_from_rows_embedded_form_roundtrip() -> None:
+    blob = _make_embedded_blob([["7", "January"], ["8", "February"], ["9", "June\nJune"]])
+    m_source = (
+        "let\n"
+        f'    Source = Table.FromRows(Json.Document(Binary.Decompress(Binary.FromText("{blob}", BinaryEncoding.Base64), Compression.Deflate)), let _t = ((type text) meta [Serialized.Text = true]) in type table [ID = _t, Month = _t]),\n'
+        '    #"Changed Type" = Table.TransformColumnTypes(Source,{{"ID", Int64.Type}, {"Month", type text}})\n'
+        "in\n"
+        '    #"Changed Type"\n'
+    )
+    ir1 = parse_m(m_source, source_name="emb.m")
+    steps = ir1.pipelines[0].steps
+    assert len(steps) == 2
+    literal = steps[0]
+    assert isinstance(literal, LiteralTableStep)
+    assert literal.columns == ("ID", "Month")
+    assert literal.rows == (("7", "January"), ("8", "February"), ("9", "June\nJune"))
+
+    # M text roundtrip + idempotency (emitted as canonical literal form).
+    m_code1 = emit_m(ir1)
+    assert "Binary.FromText" not in m_code1
+    assert "Table.FromRows(" in m_code1
+    ir2 = parse_m(m_code1, source_name="emb2.m")
+    assert ir2 == ir1
+    assert emit_m(ir2) == m_code1
+
+    # Polars roundtrip.
+    polars_code = emit_polars(ir1)
+    ast.parse(polars_code)
+    ir3 = parse_polars(polars_code, source_name="emb.py")
+    assert ir3 == ir1
+    assert emit_polars(ir3) == polars_code
+
+
+def test_m_table_from_rows_embedded_record_form() -> None:
+    # JSON records (objects) are read in declared column order.
+    blob = _make_embedded_blob([{"b": 2, "a": 1}, {"b": 4, "a": 3}])
+    m_source = (
+        "let\n"
+        f'    Source = Table.FromRows(Json.Document(Binary.Decompress(Binary.FromText("{blob}", BinaryEncoding.Base64), Compression.Deflate)), type table [a = _t, b = _t])\n'
+        "in\n"
+        "    Source\n"
+    )
+    ir1 = parse_m(m_source, source_name="rec.m")
+    literal = ir1.pipelines[0].steps[0]
+    assert isinstance(literal, LiteralTableStep)
+    assert literal.columns == ("a", "b")
+    assert literal.rows == ((1, 2), (3, 4))
+
+
+def test_m_table_from_rows_unsupported_forms() -> None:
+    # FromRows must be the first step of the pipeline.
+    not_first = (
+        "let\n"
+        '    Source = Parquet.Document(File.Contents("a.parquet")),\n'
+        '    T = Table.FromRows({{1}}, {"id"})\n'
+        "in\n"
+        "    T\n"
+    )
+    with pytest.raises(UnsupportedSemanticsError) as exc:
+        parse_m(not_first, source_name="nf.m")
+    assert exc.value.diagnostic.code == "M_UNSUPPORTED_FROM_ROWS"
+
+    # Row wider than the declared columns.
+    wide = 'let\n    Source = Table.FromRows({{1, 2}}, {"id"})\nin\n    Source\n'
+    with pytest.raises(UnsupportedSemanticsError) as exc:
+        parse_m(wide, source_name="wide.m")
+    assert exc.value.diagnostic.code == "M_UNSUPPORTED_FROM_ROWS"
+
+    # Invalid base64 payload.
+    bad_b64 = (
+        "let\n"
+        '    Source = Table.FromRows(Json.Document(Binary.Decompress(Binary.FromText("!!!", BinaryEncoding.Base64), Compression.Deflate)), type table [a = _t])\n'
+        "in\n"
+        "    Source\n"
+    )
+    with pytest.raises(UnsupportedSemanticsError) as exc:
+        parse_m(bad_b64, source_name="b64.m")
+    assert exc.value.diagnostic.code == "M_INVALID_EMBEDDED_TABLE"
+
+    # Valid base64/deflate but non-scalar JSON values.
+    bad_json = _make_embedded_blob([[["nested"]]])
+    nested = (
+        "let\n"
+        f'    Source = Table.FromRows(Json.Document(Binary.Decompress(Binary.FromText("{bad_json}", BinaryEncoding.Base64), Compression.Deflate)), type table [a = _t])\n'
+        "in\n"
+        "    Source\n"
+    )
+    with pytest.raises(UnsupportedSemanticsError) as exc:
+        parse_m(nested, source_name="nested.m")
+    assert exc.value.diagnostic.code == "M_INVALID_EMBEDDED_TABLE"

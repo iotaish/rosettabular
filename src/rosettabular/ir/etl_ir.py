@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 
 DataType = Literal["int64", "float64", "decimal", "string", "bool", "date", "datetime"]
 SourceFormat = Literal["parquet", "csv", "excel"]
@@ -180,6 +180,52 @@ class SourceStep(BaseModel):
     sheet: str | None = None
 
 
+class LiteralTableStep(BaseModel):
+    """Literal in-memory table (e.g. Power BI "Enter data" embedded tables).
+
+    Must be the first step of a pipeline. Every row has exactly
+    ``len(columns)`` values (short rows are null-padded at parse time).
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    op: Literal["literal_table"] = "literal_table"
+    columns: tuple[str, ...]
+    rows: tuple[tuple[LiteralValue, ...], ...]
+
+    @model_validator(mode="after")
+    def _rows_match_columns(self) -> LiteralTableStep:
+        for row in self.rows:
+            if len(row) != len(self.columns):
+                raise ValueError(
+                    f"LiteralTableStep row width {len(row)} does not match "
+                    f"column count {len(self.columns)}"
+                )
+        return self
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, LiteralTableStep):
+            return NotImplemented
+        return (
+            self.op == other.op
+            and self.columns == other.columns
+            and len(self.rows) == len(other.rows)
+            and all(
+                all(type(a) is type(b) and a == b for a, b in zip(r1, r2, strict=True))
+                for r1, r2 in zip(self.rows, other.rows, strict=True)
+            )
+        )
+
+    def __hash__(self) -> int:
+        return hash(
+            (
+                self.op,
+                self.columns,
+                tuple(tuple((type(v).__name__, v) for v in row) for row in self.rows),
+            )
+        )
+
+
 class SelectColumnsStep(BaseModel):
     """Project a subset of columns in order."""
 
@@ -323,6 +369,7 @@ class ConcatStep(BaseModel):
 
 EtlStep = Annotated[
     SourceStep
+    | LiteralTableStep
     | SelectColumnsStep
     | FilterRowsStep
     | CastColumnsStep
