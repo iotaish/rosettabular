@@ -378,29 +378,49 @@ def test_pbit_python_pbit_roundtrip(tmp_path: Path) -> None:
 def test_excel_python_excel_roundtrip_with_summary_and_mashup(tmp_path: Path) -> None:
     bundle = _sample_bundle("excel_demo")
     xlsx_path = tmp_path / "report.xlsx"
-    write_excel_project(bundle, xlsx_path)
+    write_notes: list[Any] = []
+    write_excel_project(bundle, xlsx_path, diagnostics=write_notes)
 
-    wb = openpyxl.load_workbook(xlsx_path, data_only=True)
+    # v0.5: data sheets are real Excel tables and Summary measures that map onto
+    # the formula safe subset are LIVE formulas; DivideExpr measures fall back to
+    # static values (noted in the write diagnostics).
+    wb = openpyxl.load_workbook(xlsx_path, data_only=False)
     try:
         assert "products" in wb.sheetnames
         assert "sales" in wb.sheetnames
         assert "Summary" in wb.sheetnames
+        assert set(wb["products"].tables.keys()) == {"products"}
+        assert set(wb["sales"].tables.keys()) == {"sales"}
         summary_rows = list(wb["Summary"].iter_rows(values_only=True))
+        sales_net_amount = wb["sales"]["F2"].value
     finally:
         wb.close()
 
     assert summary_rows[0] == ("table", "measure", "value")
     summary_map = {(r[0], r[1]): r[2] for r in summary_rows[1:]}
-    assert summary_map[("sales", "total_amount")] == pytest.approx(350.0)
-    assert summary_map[("sales", "order_count")] == 3
-    assert summary_map[("sales", "east_sales")] == pytest.approx(300.0)
+    assert summary_map[("sales", "total_amount")] == "=SUM(sales[amount])"
+    assert summary_map[("sales", "order_count")] == "=COUNT(sales[order_id])"
+    assert summary_map[("sales", "east_sales")] == '=SUMIFS(sales[amount], sales[region], "East")'
+    # DivideExpr (DAX DIVIDE semantics) is outside the formula subset -> static fallback.
     assert summary_map[("sales", "avg_unit_revenue")] == pytest.approx(350.0 / 6.0)
+    # ETL AddColumnStep is written as a calculated-column formula cell.
+    assert sales_net_amount == "=(sales[[#This Row],[amount]] * 1.1)"
+    fallback_notes = [d for d in write_notes if d.code == "EXCEL_MEASURE_STATIC_FALLBACK"]
+    assert len(fallback_notes) == 1
+    assert "avg_unit_revenue" in fallback_notes[0].message
 
     loaded_xlsx = read_excel_project(xlsx_path)
     # Summary sheet must not be treated as a data table.
     assert set(loaded_xlsx.data_tables.keys()) == {"products", "sales"}
     assert {p.name: p for p in loaded_xlsx.ir.etl.pipelines} == {
         p.name: p for p in bundle.ir.etl.pipelines
+    }
+    # Live Summary formulas are imported back as semantic measures.
+    loaded_sales = next(t for t in loaded_xlsx.ir.semantic.tables if t.name == "sales")
+    assert {m.name for m in loaded_sales.measures} == {
+        "total_amount",
+        "order_count",
+        "east_sales",
     }
 
     py_dir = tmp_path / "py_from_excel"

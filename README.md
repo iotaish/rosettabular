@@ -10,6 +10,7 @@
 - [4. 安全サブセット](#4-安全サブセット)
    - [4.1. ETL トラック（M ⇔ Polars）](#41-etl-トラックm--polars)
    - [4.2. セマンティックトラック（TMDL / DAX ⇔ Malloy）](#42-セマンティックトラックtmdl--dax--malloy)
+   - [4.3. Excel 数式トラック（構造化参照 ⇔ IR）](#43-excel-数式トラック構造化参照--ir)
 - [5. セットアップ](#5-セットアップ)
 - [6. CLI 使用例](#6-cli-使用例)
 - [7. 開発・検証コマンド](#7-開発検証コマンド)
@@ -40,7 +41,7 @@
 | **PBIP フォルダ**（`*.pbip` + TMDL） | 対応（複数行 DAX・M パーティション・リレーション・同梱データ） | 対応（Power BI Desktop 互換のディレクトリ構成） |
 | **`.pbit`**（テンプレート） | 対応（`DataModelSchema` JSON + `DataMashup`） | 対応（UTF-16 LE `DataModelSchema` + `DataMashup` ZIP） |
 | **`.pbix`**（単一バイナリ） | 対応（`pbixray` で実データ・M・DAX・リレーションを抽出） | 非対応（`PBIX_WRITE_UNSUPPORTED` 診断を返却。`--to pbip` または `--to pbit` を利用） |
-| **`.xlsx`**（Excel） | 対応（複数シート + 埋め込み Power Query M + PowerPivot モデル） | 対応（データシート + Malloy/DuckDB 計算 `Summary` シート + `DataMashup` M 埋め込み） |
+| **`.xlsx`**（Excel） | 対応（複数シート + 埋め込み Power Query M + PowerPivot モデル + テーブル内数式・`Summary` 数式の IR 取込） | 対応（データシートを実 Excel テーブル（ListObject）として定義 + ライブ数式 `Summary` シート + 計算列数式セル + `DataMashup` M 埋め込み） |
 
 ## 3. 生成 Python プロジェクト構成
 
@@ -81,6 +82,21 @@
    - `ALL`, `ALLEXCEPT`, `ALLSELECTED`, `ALLNOBLANKROW`, `REMOVEFILTERS`
    - イテレータ関数・コンテキスト遷移関数（`SUMX`, `AVERAGEX`, `FILTER`, `EARLIER` 等）
    - 双方向クロスフィルタ（`bothDirections`）および `join_many` / `join_cross`
+
+### 4.3. Excel 数式トラック（構造化参照 ⇔ IR）
+
+v0.5 で追加。Excel のライブ数式を IR 経由で往復させ、Excel 上でデータを編集しても再計算されるワークブックを生成する。サブセット外の数式は黙って誤訳せず、セルアドレス（例: `Summary!C2`）を持つ `Diagnostic`（読込時は warning として `ProjectIR.diagnostics` に収集しスキップ、書込時は静的値フォールバックの注記） を返す。
+
+1. **構造化参照**: `Table[Column]`（列全体）、`Table[@Column]` / `[@Column]` / `Table[[#This Row],[Column]]`（この行）。`#All` 等の項目指定子・A1 形式参照・名前付き範囲は対象外。テーブル名・コラム名はエスケープ不要な安全な文字集合に限定する。
+1. **集計コンテキスト**（`Summary` シートの値セルなど）→ `SemanticIR` のメジャー:
+   - `SUM` / `AVERAGE` / `MIN` / `MAX` / `COUNT` / `COUNTA(Table[Column])` → `AggExpr`（`COUNT` と `COUNTA` は IR の非 NULL カウント `count` に統合して読込み、書込時は列型が数値・日付なら `COUNT`、文字列・真偽値なら `COUNTA` を出力する）
+   - `SUMIFS(合計列, 条件列, 条件, ...)` → `FilteredExpr(AggExpr(sum, ...), filters)`（DAX の `CALCULATE`/`KEEPFILTERS` と同じフィルタ表現）。条件はリテラルまたは `">=100"` 形式の演算子付き文字列のみ
+   - `COUNTIFS(条件列, 条件, ...)` → `FilteredExpr(AggExpr(count, None), filters)`
+   - `IF(条件, 真, 偽)`（偽省略時は `FALSE`）、四則演算 `+ - * /`、比較 `= <> < <= > >=`、括弧、数値・文字列・真偽値リテラル → 既存の `SemanticExpr` ノード
+   - 集計関数でラップされていない裸の列参照（暗黙的交差）は対象外
+1. **この行コンテキスト**（テーブル内の計算列）→ `EtlIR` の `AddColumnStep` 式: `IF`・四則演算・比較・括弧・リテラル・この行参照のみ。書込時は Excel と LibreOffice の双方が解釈できる完全修飾形式 `Table[[#This Row],[Column]]` で出力する。
+1. **書込側の挙動**: データシートを実 Excel テーブル（ListObject、`TableStyleMedium9`）として定義し、構造化参照が解決できるようにする。`Summary` シートのメジャーはサブセット内ならライブ数式（例: `=SUM(sales[amount])`）で出力し、対象外（`DIVIDE` 由来の `DivideExpr`、`DISTINCTCOUNT`、メジャー参照、`AND`/`OR` 等）は Malloy/DuckDB で計算した静的値にフォールバックし `EXCEL_MEASURE_STATIC_FALLBACK` の注記を残す（`write_excel_project(..., diagnostics=list)` で収集可能。未指定時は Python の warning）。ETL の `AddColumnStep` は計算列の数式セルとして出力する。
+1. **読込側の挙動**: 実 Excel テーブル内の全データセルが同一数式である列を計算列として `AddColumnStep` に取込み、データ DataFrame からは除外する。`Summary` シートの数式セルをメジャーとして取込む。解析不能な数式・混在列・テーブル外の数式セルは warning 診断を収集してスキップし、読込自体は失敗させない。静的値のみの `Summary` セル（フォールバック値）は IR に再取込みしない。数式を持たないファイルの読込挙動は従来と同一。
 
 ## 5. セットアップ
 
