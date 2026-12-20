@@ -11,7 +11,15 @@ import pytest
 from rosettabular.emitters.m_emitter import emit_m
 from rosettabular.emitters.polars_emitter import emit_polars
 from rosettabular.ir.diagnostics import ParseError, UnsupportedSemanticsError
-from rosettabular.ir.etl_ir import AddColumnStep, JoinStep, LiteralExpr, SourceStep
+from rosettabular.ir.etl_ir import (
+    AddColumnStep,
+    CastColumnsStep,
+    DropColumnsStep,
+    FilterRowsStep,
+    JoinStep,
+    LiteralExpr,
+    SourceStep,
+)
 from rosettabular.parsers.m_parser import parse_m
 from rosettabular.parsers.polars_parser import parse_polars
 
@@ -305,3 +313,81 @@ def test_m_string_escape_sequences_roundtrip() -> None:
     with pytest.raises(ParseError) as exc:
         parse_m(bad_m, source_name="bad.m")
     assert exc.value.diagnostic.code == "M_UNKNOWN_ESCAPE"
+
+
+def test_m_source_navigation_and_promote_headers_reference_roundtrip() -> None:
+    m_source = (
+        "let\n"
+        '    Source = Excel.Workbook(File.Contents("C:\\data\\Backorders2.xlsx"), null, true),\n'
+        '    #"bank-full2_Sheet" = Source{[Item="Backorders",Kind="Sheet"]}[Data],\n'
+        '    #"Promoted Headers" = Table.PromoteHeaders(#"bank-full2_Sheet", [PromoteAllScalars=true]),\n'
+        '    #"Changed Type" = Table.TransformColumnTypes(#"Promoted Headers",{{"Col", type number}, {"Name", type text}}),\n'
+        '    #"Removed Columns" = Table.RemoveColumns(#"Changed Type",{"Col"}),\n'
+        '    #"Filtered Rows" = Table.SelectRows(#"Removed Columns", each true)\n'
+        "in\n"
+        '    #"Filtered Rows"\n'
+    )
+    ir1 = parse_m(m_source, source_name="nav.m")
+    steps = ir1.pipelines[0].steps
+    assert len(steps) == 4
+    source = steps[0]
+    assert isinstance(source, SourceStep)
+    assert source.format == "excel"
+    assert source.sheet == "Backorders"
+    assert isinstance(steps[1], CastColumnsStep)
+    assert isinstance(steps[2], DropColumnsStep)
+    filter_step = steps[3]
+    assert isinstance(filter_step, FilterRowsStep)
+    assert isinstance(filter_step.predicate, LiteralExpr)
+    assert filter_step.predicate.value is True
+
+    # M text roundtrip + idempotency.
+    m_code1 = emit_m(ir1)
+    ir2 = parse_m(m_code1, source_name="nav2.m")
+    assert ir2 == ir1
+    assert emit_m(ir2) == m_code1
+
+    # Polars roundtrip.
+    polars_code = emit_polars(ir1)
+    ast.parse(polars_code)
+    ir3 = parse_polars(polars_code, source_name="nav.py")
+    assert ir3 == ir1
+
+
+def test_m_source_navigation_unsupported_forms() -> None:
+    # Navigation on a non-source binding.
+    bad1 = (
+        "let\n"
+        '    Source = Parquet.Document(File.Contents("a.parquet")),\n'
+        '    Nav = Source{[Item="X",Kind="Sheet"]}[Data]\n'
+        "in\n"
+        "    Nav\n"
+    )
+    with pytest.raises(UnsupportedSemanticsError) as exc:
+        parse_m(bad1, source_name="bad1.m")
+    assert exc.value.diagnostic.code == "M_UNSUPPORTED_NAVIGATION"
+
+    # Index-form navigation.
+    bad2 = (
+        "let\n"
+        '    Source = Excel.Workbook(File.Contents("a.xlsx"), null, true),\n'
+        "    Nav = Source{0}[Data]\n"
+        "in\n"
+        "    Nav\n"
+    )
+    with pytest.raises(UnsupportedSemanticsError) as exc:
+        parse_m(bad2, source_name="bad2.m")
+    assert exc.value.diagnostic.code == "M_UNSUPPORTED_NAVIGATION"
+
+    # PromoteHeaders on a non-source reference.
+    bad3 = (
+        "let\n"
+        '    Source = Parquet.Document(File.Contents("a.parquet")),\n'
+        '    Sel = Table.SelectColumns(Source, {"a"}),\n'
+        "    Promoted = Table.PromoteHeaders(Sel, [PromoteAllScalars=true])\n"
+        "in\n"
+        "    Promoted\n"
+    )
+    with pytest.raises(UnsupportedSemanticsError) as exc:
+        parse_m(bad3, source_name="bad3.m")
+    assert exc.value.diagnostic.code == "M_UNSUPPORTED_PROMOTE_HEADERS"

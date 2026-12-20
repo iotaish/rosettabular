@@ -129,6 +129,14 @@ class _Token:
     column: int
 
 
+@dataclass(frozen=True)
+class _IdentityRef:
+    """Marker: a let binding that aliases a previously defined source-like binding
+    (e.g. ``Table.PromoteHeaders(<source ref>, ...)``) and contributes no step."""
+
+    name: str
+
+
 def _consume_escape(
     source: str,
     i: int,
@@ -446,8 +454,13 @@ class _MParser:
         self._expect("KEYWORD", "let")
         steps_by_name: dict[str, EtlStep] = {}
         ordered_names: list[str] = []
+        skip_names: set[str] = set()
         pending_joins: dict[str, tuple[str, JoinStep, _Token]] = {}
         step_alias_of: dict[str, str] = {}
+        # Direct file-source bindings that can be navigated (Excel.Workbook/Csv.Document).
+        navigable_sources: set[str] = set()
+        # Source-like bindings usable as Table.PromoteHeaders reference targets.
+        source_names: set[str] = set()
 
         while True:
             name_tok = self._peek()
@@ -463,17 +476,61 @@ class _MParser:
                 )
             step_name = self._advance().value
             self._expect("OP", "=")
-            parsed = self._parse_step_rhs(steps_by_name, pending_joins, step_alias_of)
-            if isinstance(parsed, tuple):
-                join_col, join_step, join_tok = parsed
-                pending_joins[step_name] = (join_col, join_step, join_tok)
-                steps_by_name[step_name] = join_step
-                ordered_names.append(step_name)
-                step_alias_of[step_name] = step_name
+            rhs_tok = self._peek()
+            if (
+                rhs_tok.kind in {"IDENT", "QIDENT"}
+                and self._peek(1).kind == "OP"
+                and self._peek(1).value in {"{", "["}
+            ):
+                self._parse_source_navigation(
+                    step_name,
+                    steps_by_name,
+                    ordered_names,
+                    skip_names,
+                    navigable_sources,
+                    source_names,
+                )
             else:
-                steps_by_name[step_name] = parsed
-                ordered_names.append(step_name)
-                step_alias_of[step_name] = step_name
+                is_file_source = rhs_tok.kind == "IDENT" and rhs_tok.value in {
+                    "Excel.Workbook",
+                    "Csv.Document",
+                }
+                parsed = self._parse_step_rhs(
+                    steps_by_name, pending_joins, step_alias_of, source_names
+                )
+                if isinstance(parsed, tuple):
+                    join_col, join_step, join_tok = parsed
+                    pending_joins[step_name] = (join_col, join_step, join_tok)
+                    steps_by_name[step_name] = join_step
+                    ordered_names.append(step_name)
+                    step_alias_of[step_name] = step_name
+                elif isinstance(parsed, _IdentityRef):
+                    # Identity binding (e.g. Table.PromoteHeaders on a source
+                    # reference): alias the referenced step, contribute no step.
+                    ref_step = steps_by_name.get(parsed.name)
+                    if ref_step is None:
+                        raise UnsupportedSemanticsError(
+                            make_diagnostic(
+                                "M_UNKNOWN_STEP",
+                                f"Identity reference '{parsed.name}' is not defined",
+                                source=self._source_name,
+                                line=rhs_tok.line,
+                                column=rhs_tok.column,
+                            )
+                        )
+                    steps_by_name[step_name] = ref_step
+                    skip_names.add(step_name)
+                    ordered_names.append(step_name)
+                    step_alias_of[step_name] = step_name
+                    if parsed.name in source_names:
+                        source_names.add(step_name)
+                else:
+                    steps_by_name[step_name] = parsed
+                    ordered_names.append(step_name)
+                    step_alias_of[step_name] = step_name
+                    if is_file_source and isinstance(parsed, SourceStep):
+                        navigable_sources.add(step_name)
+                        source_names.add(step_name)
             if self._match("OP", ",") is None:
                 break
 
@@ -492,17 +549,142 @@ class _MParser:
             )
         final_steps: list[EtlStep] = []
         for sname in ordered_names:
-            if sname in steps_by_name:
-                step = steps_by_name[sname]
-                final_steps.append(step)
+            if sname in steps_by_name and sname not in skip_names:
+                final_steps.append(steps_by_name[sname])
         return tuple(final_steps)
+
+    def _parse_source_navigation(
+        self,
+        step_name: str,
+        steps_by_name: dict[str, EtlStep],
+        ordered_names: list[str],
+        skip_names: set[str],
+        navigable_sources: set[str],
+        source_names: set[str],
+    ) -> None:
+        """Parse ``Name = Base{[Item="X",Kind="Sheet"]}[Data]`` source navigation.
+
+        The navigated sheet replaces the base binding's SourceStep in place and
+        the navigation binding itself contributes no additional step.
+        """
+        base_tok = self._peek()
+        base_name = self._expect_name()
+        opener = self._advance()
+        if opener.value == "[":
+            raise UnsupportedSemanticsError(
+                make_diagnostic(
+                    "M_UNSUPPORTED_NAVIGATION",
+                    f"Field access on '{base_name}' is not supported; expected record navigation "
+                    f'like {base_name}{{[Item="Sheet",Kind="Sheet"]}}[Data]',
+                    source=self._source_name,
+                    line=opener.line,
+                    column=opener.column,
+                )
+            )
+        if self._peek().kind != "OP" or self._peek().value != "[":
+            tok = self._peek()
+            raise UnsupportedSemanticsError(
+                make_diagnostic(
+                    "M_UNSUPPORTED_NAVIGATION",
+                    "Index-based navigation is not supported; use the record form "
+                    '{[Item="Sheet",Kind="Sheet"]}[Data]',
+                    source=self._source_name,
+                    line=tok.line,
+                    column=tok.column,
+                )
+            )
+        self._expect("OP", "[")
+        item: str | None = None
+        while True:
+            key_tok = self._expect("IDENT")
+            self._expect("OP", "=")
+            val_tok = self._expect("STRING")
+            if key_tok.value == "Item":
+                item = val_tok.value
+            elif key_tok.value == "Kind" and val_tok.value != "Sheet":
+                raise UnsupportedSemanticsError(
+                    make_diagnostic(
+                        "M_UNSUPPORTED_NAVIGATION",
+                        f'Only Kind="Sheet" navigation is supported, got Kind={val_tok.value!r}',
+                        source=self._source_name,
+                        line=val_tok.line,
+                        column=val_tok.column,
+                    )
+                )
+            if self._match("OP", ",") is None:
+                break
+        self._expect("OP", "]")
+        self._expect("OP", "}")
+        self._expect("OP", "[")
+        data_tok = self._expect("IDENT")
+        if data_tok.value != "Data":
+            raise UnsupportedSemanticsError(
+                make_diagnostic(
+                    "M_UNSUPPORTED_NAVIGATION",
+                    f"Expected [Data] after the navigation record, got [{data_tok.value}]",
+                    source=self._source_name,
+                    line=data_tok.line,
+                    column=data_tok.column,
+                )
+            )
+        self._expect("OP", "]")
+        if item is None:
+            raise UnsupportedSemanticsError(
+                make_diagnostic(
+                    "M_UNSUPPORTED_NAVIGATION",
+                    'Navigation record must contain an Item="..." key',
+                    source=self._source_name,
+                    line=base_tok.line,
+                    column=base_tok.column,
+                )
+            )
+        if base_name not in navigable_sources:
+            raise UnsupportedSemanticsError(
+                make_diagnostic(
+                    "M_UNSUPPORTED_NAVIGATION",
+                    f"Navigation target '{base_name}' is not a file source binding "
+                    "(Excel.Workbook/Csv.Document)",
+                    source=self._source_name,
+                    line=base_tok.line,
+                    column=base_tok.column,
+                )
+            )
+        base_step = steps_by_name[base_name]
+        if not isinstance(base_step, SourceStep):
+            raise UnsupportedSemanticsError(
+                make_diagnostic(
+                    "M_UNSUPPORTED_NAVIGATION",
+                    f"Navigation target '{base_name}' does not hold a source step",
+                    source=self._source_name,
+                    line=base_tok.line,
+                    column=base_tok.column,
+                )
+            )
+        if base_step.sheet is not None:
+            raise UnsupportedSemanticsError(
+                make_diagnostic(
+                    "M_UNSUPPORTED_NAVIGATION",
+                    f"Source binding '{base_name}' is already navigated; multiple sheet "
+                    "navigations from one source are outside the safe subset",
+                    source=self._source_name,
+                    line=base_tok.line,
+                    column=base_tok.column,
+                )
+            )
+        new_step = SourceStep(op="source", format=base_step.format, path=base_step.path, sheet=item)
+        steps_by_name[base_name] = new_step
+        steps_by_name[step_name] = new_step
+        skip_names.add(step_name)
+        ordered_names.append(step_name)
+        source_names.add(step_name)
 
     def _parse_step_rhs(
         self,
         steps_by_name: dict[str, EtlStep],
         pending_joins: dict[str, tuple[str, JoinStep, _Token]],
         step_alias_of: dict[str, str],
-    ) -> EtlStep | tuple[str, JoinStep, _Token]:
+        source_names: set[str],
+    ) -> EtlStep | tuple[str, JoinStep, _Token] | _IdentityRef:
         tok = self._peek()
         if tok.kind != "IDENT":
             raise UnsupportedSemanticsError(
@@ -523,7 +705,7 @@ class _MParser:
         if func_name == "Excel.Workbook":
             return self._parse_excel_source()
         if func_name == "Table.PromoteHeaders":
-            return self._parse_promote_headers()
+            return self._parse_promote_headers(source_names)
         if func_name == "Table.SelectColumns":
             return self._parse_select_columns()
         if func_name == "Table.SelectRows":
@@ -611,7 +793,7 @@ class _MParser:
                 self._expect("OP", "]")
         return SourceStep(op="source", format="excel", path=path, sheet=sheet)
 
-    def _parse_promote_headers(self) -> SourceStep:
+    def _parse_promote_headers(self, source_names: set[str]) -> SourceStep | _IdentityRef:
         self._expect("IDENT", "Table.PromoteHeaders")
         self._expect("OP", "(")
         inner = self._peek()
@@ -619,11 +801,20 @@ class _MParser:
             source = self._parse_csv_source()
         elif inner.kind == "IDENT" and inner.value == "Excel.Workbook":
             source = self._parse_excel_source()
+        elif inner.kind in {"IDENT", "QIDENT"} and inner.value in source_names:
+            # Reference form: Table.PromoteHeaders(<source binding>, ...) is an
+            # identity because headers are already handled by the SourceStep.
+            ref_name = self._advance().value
+            if self._match("OP", ",") is not None:
+                self._skip_balanced_arg()
+            self._expect("OP", ")")
+            return _IdentityRef(name=ref_name)
         else:
             raise UnsupportedSemanticsError(
                 make_diagnostic(
                     "M_UNSUPPORTED_PROMOTE_HEADERS",
-                    f"Table.PromoteHeaders is only supported directly wrapping Csv.Document or Excel.Workbook, got {inner.value!r}",
+                    "Table.PromoteHeaders is only supported directly wrapping Csv.Document "
+                    f"or Excel.Workbook, or referencing a source binding, got {inner.value!r}",
                     source=self._source_name,
                     line=inner.line,
                     column=inner.column,
