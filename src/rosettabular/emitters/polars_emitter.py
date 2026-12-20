@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import keyword
+import re
+
 from rosettabular.ir.diagnostics import EmitError, make_diagnostic
 from rosettabular.ir.etl_ir import (
     AddColumnStep,
@@ -58,6 +61,33 @@ _POLARS_OP_EMIT: dict[BinaryOp, str] = {
     "and": "&",
     "or": "|",
 }
+
+# Wire-format constant: must match _REGISTRY_VAR in parsers/polars_parser.py.
+# Emitted only when at least one pipeline name needed sanitization; maps
+# sanitized identifiers back to the original pipeline names.
+_REGISTRY_VAR = "_rosettabular_pipeline_names"
+_IDENT_INVALID_RE = re.compile(r"[^0-9A-Za-z_]")
+
+
+def _sanitize_ident(name: str, used: set[str]) -> str:
+    """Map an arbitrary pipeline name to a unique valid Python identifier.
+
+    Deterministic for a given iteration order: invalid characters become
+    underscores, leading digits are prefixed, Python keywords and the ``pl``
+    import are suffixed, and collisions receive a numeric suffix.
+    """
+    ident = _IDENT_INVALID_RE.sub("_", name)
+    if not ident or ident[0].isdigit():
+        ident = f"_{ident}"
+    if keyword.iskeyword(ident) or ident == "pl":
+        ident = f"{ident}_"
+    candidate = ident
+    suffix = 2
+    while candidate in used:
+        candidate = f"{ident}_{suffix}"
+        suffix += 1
+    used.add(candidate)
+    return candidate
 
 
 def _emit_expr(expr: EtlExpr) -> str:
@@ -141,7 +171,7 @@ def _topo_sort_pipelines(pipelines: tuple[EtlPipeline, ...]) -> list[EtlPipeline
     return result
 
 
-def _emit_pipeline(pipeline: EtlPipeline) -> str:
+def _emit_pipeline(pipeline: EtlPipeline, ident_of: dict[str, str]) -> str:
     if not pipeline.steps or not isinstance(
         pipeline.steps[0], (SourceStep, LiteralTableStep, ConcatStep)
     ):
@@ -154,7 +184,7 @@ def _emit_pipeline(pipeline: EtlPipeline) -> str:
         )
     first = pipeline.steps[0]
     if isinstance(first, ConcatStep):
-        items = ", ".join(first.pipelines)
+        items = ", ".join(ident_of.get(name, name) for name in first.pipelines)
         lines = [f"pl.concat([{items}])"]
     elif isinstance(first, LiteralTableStep):
         columns = {c: [row[i] for row in first.rows] for i, c in enumerate(first.columns)}
@@ -180,11 +210,12 @@ def _emit_pipeline(pipeline: EtlPipeline) -> str:
         elif isinstance(step, AddColumnStep):
             lines.append(f".with_columns({_emit_expr(step.expr)}.alias({step.name!r}))")
         elif isinstance(step, JoinStep):
+            right_ident = ident_of.get(step.right_pipeline, step.right_pipeline)
             if step.right_columns is not None and len(step.right_columns) > 0:
                 cols = list(step.right_on) + list(step.right_columns)
-                right_expr = f"{step.right_pipeline}.select({cols!r})"
+                right_expr = f"{right_ident}.select({cols!r})"
             else:
-                right_expr = step.right_pipeline
+                right_expr = right_ident
             lines.append(
                 f".join({right_expr}, left_on={list(step.left_on)!r}, "
                 f"right_on={list(step.right_on)!r}, how={step.how!r})"
@@ -236,13 +267,31 @@ def _emit_pipeline(pipeline: EtlPipeline) -> str:
             )
 
     chain = "\n    ".join(lines)
-    return f"{pipeline.name} = (\n    {chain}\n)"
+    return f"{ident_of.get(pipeline.name, pipeline.name)} = (\n    {chain}\n)"
 
 
 def emit_polars(etl_ir: EtlIR) -> str:
-    """Emit canonical EtlIR as a Polars LazyFrame Python script."""
+    """Emit canonical EtlIR as a Polars LazyFrame Python script.
+
+    Pipeline names that are not valid Python identifiers are sanitized, and a
+    ``_rosettabular_pipeline_names`` registry mapping sanitized identifiers
+    back to the original names is emitted so the parser can restore them.
+    """
     if not etl_ir.pipelines:
         raise EmitError(make_diagnostic("POLARS_EMIT_EMPTY", "Cannot emit empty EtlIR"))
     ordered = _topo_sort_pipelines(etl_ir.pipelines)
-    blocks = [_emit_pipeline(pipeline) for pipeline in ordered]
-    return "import polars as pl\n\n" + "\n\n".join(blocks) + "\n"
+    used: set[str] = {"pl", _REGISTRY_VAR}
+    ident_of: dict[str, str] = {}
+    for pipeline in ordered:
+        ident_of[pipeline.name] = _sanitize_ident(pipeline.name, used)
+    header = ["import polars as pl"]
+    renamed: dict[str, str] = {}
+    for pipeline in ordered:
+        ident = ident_of[pipeline.name]
+        if ident != pipeline.name:
+            renamed[ident] = pipeline.name
+    if renamed:
+        header.append("")
+        header.append(f"{_REGISTRY_VAR} = {renamed!r}")
+    blocks = [_emit_pipeline(pipeline, ident_of) for pipeline in ordered]
+    return "\n".join(header) + "\n\n" + "\n\n".join(blocks) + "\n"

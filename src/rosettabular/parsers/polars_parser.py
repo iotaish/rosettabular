@@ -67,10 +67,16 @@ _POLARS_AGG_MAP: dict[str, AggFunc] = {
 
 _VALID_JOIN_KINDS: frozenset[str] = frozenset({"inner", "left", "right", "full"})
 
+# Wire-format constant: must match _REGISTRY_VAR in emitters/polars_emitter.py.
+# When pipeline names are not valid Python identifiers, the emitter sanitizes
+# them and records the original names in this registry assignment.
+_REGISTRY_VAR = "_rosettabular_pipeline_names"
+
 
 class _PolarsParser:
     def __init__(self, source_name: str) -> None:
         self._source_name = source_name
+        self._name_map: dict[str, str] = {}
 
     def _span(self, node: ast.AST) -> tuple[int, int]:
         return (getattr(node, "lineno", 1), getattr(node, "col_offset", 0) + 1)
@@ -102,6 +108,7 @@ class _PolarsParser:
             ) from exc
 
         pipelines: list[EtlPipeline] = []
+        self._name_map = self._extract_name_map(tree)
         for stmt in tree.body:
             if isinstance(stmt, ast.Import):
                 for alias in stmt.names:
@@ -118,8 +125,13 @@ class _PolarsParser:
                         "Only simple variable assignments are supported",
                         stmt,
                     )
+                target_id = stmt.targets[0].id
+                if target_id == _REGISTRY_VAR:
+                    continue
                 steps = self._parse_chain(stmt.value)
-                pipelines.append(EtlPipeline(name=stmt.targets[0].id, steps=steps))
+                pipelines.append(
+                    EtlPipeline(name=self._name_map.get(target_id, target_id), steps=steps)
+                )
             elif isinstance(stmt, ast.Expr):
                 steps = self._parse_chain(stmt.value)
                 pipelines.append(EtlPipeline(name="main", steps=steps))
@@ -133,6 +145,47 @@ class _PolarsParser:
         if not pipelines:
             raise self._err_parse("POLARS_EMPTY", "No Polars pipeline found", tree)
         return EtlIR(pipelines=tuple(pipelines))
+
+    def _extract_name_map(self, tree: ast.Module) -> dict[str, str]:
+        """Read the optional pipeline-name registry emitted for sanitized identifiers."""
+        name_map: dict[str, str] = {}
+        for stmt in tree.body:
+            if not (
+                isinstance(stmt, ast.Assign)
+                and len(stmt.targets) == 1
+                and isinstance(stmt.targets[0], ast.Name)
+                and stmt.targets[0].id == _REGISTRY_VAR
+            ):
+                continue
+            if name_map:
+                raise self._err_parse(
+                    "POLARS_DUPLICATE_REGISTRY",
+                    "Duplicate pipeline-name registry assignment",
+                    stmt,
+                )
+            if not isinstance(stmt.value, ast.Dict):
+                raise self._err_parse(
+                    "POLARS_INVALID_REGISTRY",
+                    "Pipeline-name registry must be a dict of string literals",
+                    stmt.value,
+                )
+            for key_node, value_node in zip(stmt.value.keys, stmt.value.values, strict=False):
+                if not (
+                    isinstance(key_node, ast.Constant)
+                    and isinstance(key_node.value, str)
+                    and isinstance(value_node, ast.Constant)
+                    and isinstance(value_node.value, str)
+                ):
+                    raise self._err_parse(
+                        "POLARS_INVALID_REGISTRY",
+                        "Pipeline-name registry must map string literals to string literals",
+                        stmt.value,
+                    )
+                name_map[key_node.value] = value_node.value
+        return name_map
+
+    def _resolve_name(self, ident: str) -> str:
+        return self._name_map.get(ident, ident)
 
     def _is_pl_attr(self, node: ast.expr, attr: str) -> bool:
         return (
@@ -242,7 +295,7 @@ class _PolarsParser:
                         "pl.concat(...) items must be pipeline variable names",
                         el,
                     )
-                names.append(el.id)
+                names.append(self._resolve_name(el.id))
             return ConcatStep(op="concat", pipelines=tuple(names))
         if self._is_pl_attr(call.func, "scan_parquet"):
             path = (
@@ -583,14 +636,14 @@ class _PolarsParser:
         right_pipeline: str
         selected_right: tuple[str, ...] | None = None
         if isinstance(right_node, ast.Name):
-            right_pipeline = right_node.id
+            right_pipeline = self._resolve_name(right_node.id)
         elif (
             isinstance(right_node, ast.Call)
             and isinstance(right_node.func, ast.Attribute)
             and right_node.func.attr == "select"
             and isinstance(right_node.func.value, ast.Name)
         ):
-            right_pipeline = right_node.func.value.id
+            right_pipeline = self._resolve_name(right_node.func.value.id)
             selected_right = self._parse_select(right_node).columns
         else:
             raise self._err_unsupported(
