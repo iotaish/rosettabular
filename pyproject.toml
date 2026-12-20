@@ -4,7 +4,7 @@ build-backend = "uv_build"
 
 [project]
 name = "rosettabular"
-version = "0.3.0"
+version = "0.4.0"
 description = "Bidirectional transpiler between Excel/Power BI (M, DAX, TMDL) and Parquet/Polars/Malloy (DuckDB) via a canonical IR"
 readme = "README.md"
 requires-python = ">=3.12"

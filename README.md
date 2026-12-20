@@ -67,7 +67,10 @@
 
 1. 対応操作はソース読込（Parquet / CSV / Excel）、縦結合（`Table.Combine` / `pl.concat`）、列選択（`Table.SelectColumns` / `select`）、列名変更（`Table.RenameColumns` / `rename`）、列削除（`Table.RemoveColumns` / `drop`）、重複除去（`Table.Distinct` / `unique`）、NULL 置換（`Table.ReplaceValue` / `fill_null`）、行フィルタ（`Table.SelectRows` / `filter`）、型変換（`Table.TransformColumnTypes` / `cast`）、計算列追加（`Table.AddColumn` / `with_columns`）、結合（`Table.NestedJoin` + `Table.ExpandTableColumn` / `join`）、グループ集計（`Table.Group` / `group_by().agg()`）、ソート（`Table.Sort` / `sort`）である。
 1. 対応スカラー関数は文字列（`Text.Upper` / `to_uppercase`, `Text.Lower` / `to_lowercase`, `Text.Trim` / `strip_chars`, `Text.Combine` / `concat_str`）および日付（`Date.Year` / `dt.year`, `Date.Month` / `dt.month`, `Date.Day` / `dt.day`）である。
-1. Polars 側の入力は `pl.scan_parquet(...)`、`pl.scan_csv(...)`、`pl.read_excel(...).lazy()`、`pl.concat([...])` から始まる宣言的メソッドチェーンを対象とする。
+1. Polars 側の入力は `pl.scan_parquet(...)`、`pl.scan_csv(...)`、`pl.read_excel(...).lazy()`、`pl.concat([...])`、`pl.LazyFrame({...})` から始まる宣言的メソッドチェーンを対象とする。
+1. 実務ファイルで頻出する構文にも対応する: `Table.FromRows`（リテラル形式および Power BI Desktop の埋め込み形式 `Json.Document(Binary.Decompress(Binary.FromText(...)))` をデコード）、`Table.ReplaceValue(..., Replacer.ReplaceText, ...)`（文字列置換 ⇔ `str.replace_all(literal=True)`）、`Excel.Workbook` 直後の `Source{[Item="...",Kind="Sheet"]}[Data]` ナビゲーション、`Table.PromoteHeaders` の参照形式、M 文字列エスケープ `#(lf)` / `#(cr)` / `#(tab)`。
+1. クラウド・外部ソース（`AzureStorage.BlobContents`, `Web.Contents`, `SharePoint.Files`, `Sql.Database` 等）はローカルファイルへ変換できないため `M_UNSUPPORTED_CLOUD_SOURCE` 診断を返す（手動ダウンロード後に `File.Contents` で参照する運用を案内）。
+1. Polars 出力時、パイプライン名が Python 識別子として無効な場合（スペース・先頭数字・キーワード等）は決定論的にサニタイズし、`_rosettabular_pipeline_names` レジストリ代入を先頭に出力して元の名前をパース時に復元する。有効な識別子のみの場合は従来とバイト単位で同一の出力となる。
 
 ### 4.2. セマンティックトラック（TMDL / DAX ⇔ Malloy）
 
