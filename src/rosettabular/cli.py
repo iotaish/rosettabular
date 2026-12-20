@@ -11,8 +11,19 @@ import typer
 
 from rosettabular.emitters import compile_malloy, emit_m, emit_malloy, emit_polars, emit_tmdl
 from rosettabular.io import excel_to_parquet as convert_excel_to_parquet
-from rosettabular.ir import DataType, ProjectIR, RosettabularError
+from rosettabular.ir import DataType, EmitError, ProjectIR, RosettabularError, make_diagnostic
 from rosettabular.parsers import parse_m, parse_malloy, parse_polars, parse_tmdl
+from rosettabular.projects import (
+    read_excel_project,
+    read_pbip_project,
+    read_pbit,
+    read_pbix,
+    read_python_project,
+    write_excel_project,
+    write_pbip_project,
+    write_pbit,
+    write_python_project,
+)
 
 app = typer.Typer(
     name="rosettabular",
@@ -22,6 +33,7 @@ app = typer.Typer(
 
 FormatName = Literal["m", "polars", "tmdl", "malloy"]
 ValidateFormat = Literal["polars", "malloy"]
+ProjectFormat = Literal["excel", "pbip", "pbit", "pbix", "python"]
 
 _ETL_FORMATS: frozenset[str] = frozenset({"m", "polars"})
 _SEMANTIC_FORMATS: frozenset[str] = frozenset({"tmdl", "malloy"})
@@ -246,6 +258,99 @@ def validate_cmd(
         typer.echo(sql)
     else:
         typer.echo(f"Valid Malloy model: {input_path}")
+
+
+def _detect_project_format(input_path: Path) -> ProjectFormat:
+    if input_path.is_dir():
+        if list(input_path.glob("*.pbip")) or list(input_path.glob("*.SemanticModel")):
+            return "pbip"
+        if (input_path / "pyproject.toml").exists() or (
+            input_path / "semantic" / "model.malloy"
+        ).exists():
+            return "python"
+        raise typer.BadParameter(
+            f"Cannot detect project format for directory '{input_path}'. Pass --from explicitly."
+        )
+    suffix = input_path.suffix.lower()
+    if suffix == ".xlsx":
+        return "excel"
+    if suffix == ".pbip":
+        return "pbip"
+    if suffix == ".pbit":
+        return "pbit"
+    if suffix == ".pbix":
+        return "pbix"
+    raise typer.BadParameter(
+        f"Cannot detect project format for '{input_path}'. Pass --from explicitly."
+    )
+
+
+@app.command("project")
+def project_cmd(
+    target_format: Annotated[
+        ProjectFormat,
+        typer.Option("--to", help="Target project format (python, pbip, pbit, excel)."),
+    ],
+    input_path: Annotated[
+        Path,
+        typer.Option("--input", "-i", help="Source project file or directory path."),
+    ],
+    output_path: Annotated[
+        Path,
+        typer.Option("--output", "-o", help="Destination project file or directory path."),
+    ],
+    source_format: Annotated[
+        ProjectFormat | None,
+        typer.Option(
+            "--from",
+            help="Source project format (excel, pbip, pbit, pbix, python). Auto-detected when omitted.",
+        ),
+    ] = None,
+) -> None:
+    """Transpile an entire Excel / Power BI / uv Python project via ProjectBundle."""
+    if not input_path.exists():
+        typer.echo(f"Error: input path not found: {input_path}", err=True)
+        raise typer.Exit(code=1)
+
+    if target_format == "pbix":
+        err = EmitError(
+            make_diagnostic(
+                "PBIX_WRITE_UNSUPPORTED",
+                "Writing compressed .pbix binaries is not supported on non-Windows runtimes",
+                hint="Power BI への書き出しは --to pbip または --to pbit を使用してください",
+            )
+        )
+        typer.echo(str(err), err=True)
+        raise typer.Exit(code=1)
+
+    resolved_from = (
+        source_format if source_format is not None else _detect_project_format(input_path)
+    )
+    try:
+        if resolved_from == "excel":
+            bundle = read_excel_project(input_path)
+        elif resolved_from == "pbip":
+            bundle = read_pbip_project(input_path)
+        elif resolved_from == "pbit":
+            bundle = read_pbit(input_path)
+        elif resolved_from == "pbix":
+            bundle = read_pbix(input_path)
+        else:
+            bundle = read_python_project(input_path)
+
+        if target_format == "python":
+            written = write_python_project(bundle, output_path)
+        elif target_format == "pbip":
+            written = write_pbip_project(bundle, output_path)
+        elif target_format == "pbit":
+            written = write_pbit(bundle, output_path)
+        else:
+            written = write_excel_project(bundle, output_path)
+    except RosettabularError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(str(written))
 
 
 if __name__ == "__main__":

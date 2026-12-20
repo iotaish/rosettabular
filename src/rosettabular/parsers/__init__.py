@@ -4,7 +4,7 @@ from rosettabular.parsers.dax_parser import parse_dax
 from rosettabular.parsers.m_parser import parse_m
 from rosettabular.parsers.malloy_parser import parse_malloy
 from rosettabular.parsers.polars_parser import parse_polars
-from rosettabular.parsers.tmdl_parser import parse_tmdl, parse_tmdl_dir
+from rosettabular.parsers.tmdl_parser import parse_tmdl, parse_tmdl_dir, parse_tmdl_partitions
 
 __all__ = [
     "parse_dax",
@@ -13,4 +13,5 @@ __all__ = [
     "parse_polars",
     "parse_tmdl",
     "parse_tmdl_dir",
+    "parse_tmdl_partitions",
 ]

@@ -237,7 +237,13 @@ def _run_malloy_compile(cmd_base: list[str], model_path: Path, query: str | None
     cmd = [*cmd_base, "compile", str(model_path)]
     if query is not None:
         cmd.append(query)
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    proc = subprocess.run(
+        cmd,
+        cwd=str(model_path.parent),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout).strip()
         line_match = re.search(r"line\s+(\d+):", detail)

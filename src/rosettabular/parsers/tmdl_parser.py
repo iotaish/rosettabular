@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from rosettabular.ir.diagnostics import ParseError, UnsupportedSemanticsError, make_diagnostic
-from rosettabular.ir.etl_ir import DataType
+from rosettabular.ir.etl_ir import DataType, EtlIR, EtlPipeline
 from rosettabular.ir.semantic_ir import (
     ColumnIR,
     DimensionIR,
@@ -17,6 +17,7 @@ from rosettabular.ir.semantic_ir import (
     TableIR,
 )
 from rosettabular.parsers.dax_parser import parse_dax
+from rosettabular.parsers.m_parser import parse_m
 
 _TMDL_TYPE_MAP: dict[str, DataType] = {
     "int64": "int64",
@@ -30,6 +31,170 @@ _TMDL_TYPE_MAP: dict[str, DataType] = {
 }
 
 _FILE_CONTENTS_RE = re.compile(r'File\.Contents\("((?:[^"]|"")*)"\)')
+
+_SKIPPABLE_TOP_LEVEL_PREFIXES = (
+    "database ",
+    "model ",
+    "cultureInfo ",
+    "ref table ",
+    "ref cultureInfo ",
+    "annotation ",
+)
+
+_TMDL_PROPERTY_PREFIXES = (
+    "formatString:",
+    "lineageTag:",
+    "displayFolder:",
+    "summarizeBy:",
+    "dataType:",
+    "dataCategory:",
+    "sourceColumn:",
+    "sortByColumn:",
+    "description:",
+    "annotation ",
+    "changedProperty ",
+    "extendedProperty ",
+    "isHidden:",
+    "isKey:",
+    "isAvailableInMdx:",
+    "isNameInferred:",
+    "isDataTypeInferred:",
+)
+
+_TMDL_FLAG_PROPERTIES = frozenset(
+    {
+        "isHidden",
+        "isKey",
+        "isNameInferred",
+        "isDataTypeInferred",
+        "isNullable",
+        "isUnique",
+        "isPrivate",
+        "isDefaultLabel",
+        "isDefaultImage",
+    }
+)
+
+
+def _is_tmdl_property_line(stripped: str) -> bool:
+    return stripped in _TMDL_FLAG_PROPERTIES or stripped.startswith(_TMDL_PROPERTY_PREFIXES)
+
+
+def _collect_calc_expr(
+    lines: list[str],
+    decl_line_idx: int,
+    decl_indent: int,
+    initial_rhs: str,
+    decl_col_offset: int,
+) -> tuple[str, int, int, int]:
+    """Collect a single-line, indented multi-line, or triple-backtick DAX expression.
+
+    Returns ``(expr_text, expr_line_no_1based, expr_col_offset, next_line_idx)``.
+    """
+    n = len(lines)
+    if initial_rhs.startswith("```"):
+        after_fence = initial_rhs[3:]
+        if after_fence.endswith("```") and len(after_fence) >= 3:
+            expr = after_fence[:-3].strip()
+            i = decl_line_idx + 1
+            while i < n:
+                pstripped = lines[i].strip()
+                if not pstripped or pstripped.startswith("//"):
+                    i += 1
+                    continue
+                if _indent_level(lines[i]) <= decl_indent:
+                    break
+                i += 1
+            return (expr, decl_line_idx + 1, decl_col_offset + 3, i)
+
+        body_lines: list[str] = []
+        if after_fence.strip():
+            body_lines.append(after_fence)
+        expr_line_no = decl_line_idx + 2
+        i = decl_line_idx + 1
+        while i < n:
+            if lines[i].strip() == "```":
+                i += 1
+                break
+            body_lines.append(lines[i].strip())
+            i += 1
+        while i < n:
+            pstripped = lines[i].strip()
+            if not pstripped or pstripped.startswith("//"):
+                i += 1
+                continue
+            if _indent_level(lines[i]) <= decl_indent:
+                break
+            i += 1
+        return ("\n".join(body_lines).strip(), expr_line_no, 0, i)
+
+    if initial_rhs:
+        i = decl_line_idx + 1
+        while i < n:
+            pstripped = lines[i].strip()
+            if not pstripped or pstripped.startswith("//"):
+                i += 1
+                continue
+            if _indent_level(lines[i]) <= decl_indent:
+                break
+            i += 1
+        return (initial_rhs, decl_line_idx + 1, decl_col_offset, i)
+
+    # Multi-line expression following an empty `=`
+    expr_lines: list[str] = []
+    expr_line_no = decl_line_idx + 1
+    i = decl_line_idx + 1
+    while i < n:
+        pline = lines[i]
+        pstripped = pline.strip()
+        if not pstripped or pstripped.startswith("//"):
+            if expr_lines:
+                expr_lines.append("")
+            i += 1
+            continue
+        if _indent_level(pline) <= decl_indent:
+            break
+        if _is_tmdl_property_line(pstripped):
+            break
+        if not expr_lines:
+            expr_line_no = i + 1
+        expr_lines.append(pstripped)
+        i += 1
+    # Skip any remaining property lines belonging to this declaration.
+    while i < n:
+        pstripped = lines[i].strip()
+        if not pstripped or pstripped.startswith("//"):
+            i += 1
+            continue
+        if _indent_level(lines[i]) <= decl_indent:
+            break
+        i += 1
+    return ("\n".join(expr_lines).strip(), expr_line_no, 0, i)
+
+
+def _extract_partition_m_source(partition_lines: list[str]) -> str | None:
+    """Extract the M expression text under ``source =`` from a partition block."""
+    src_idx: int | None = None
+    inline = ""
+    for idx, line in enumerate(partition_lines):
+        stripped = line.strip()
+        if stripped.startswith("source") and "=" in stripped:
+            lhs, rhs = stripped.split("=", 1)
+            if lhs.strip() == "source":
+                src_idx = idx
+                inline = rhs.strip()
+                break
+    if src_idx is None:
+        return None
+    collected: list[str] = []
+    if inline:
+        collected.append(inline)
+    for line in partition_lines[src_idx + 1 :]:
+        if line.strip().startswith("annotation "):
+            break
+        collected.append(line.strip())
+    text = "\n".join(collected).strip()
+    return text if text else None
 
 
 def _indent_level(line: str) -> int:
@@ -168,19 +333,28 @@ def parse_tmdl(source: str, *, source_name: str = "<tmdl>") -> SemanticIR:
                     col_name, rhs, rhs_off = _split_decl_eq(rest)
                     if rhs is not None:
                         col_off = tline.find(rest) + rhs_off
-                        raw_table.dimensions.append(
-                            _RawCalc(name=col_name, expr=rhs, line_no=i + 1, col_offset=col_off)
+                        expr_text, expr_line_no, expr_col_off, next_i = _collect_calc_expr(
+                            lines, i, tindent, rhs, col_off
                         )
-                        i += 1
-                        while i < n:
-                            pline = lines[i]
-                            pstripped = pline.strip()
-                            if not pstripped or pstripped.startswith("//"):
-                                i += 1
-                                continue
-                            if _indent_level(pline) <= tindent:
-                                break
-                            i += 1
+                        if not expr_text:
+                            raise ParseError(
+                                make_diagnostic(
+                                    "TMDL_INVALID_COLUMN",
+                                    f"Calculated column '{col_name}' is missing a DAX expression",
+                                    source=source_name,
+                                    line=i + 1,
+                                    column=1,
+                                )
+                            )
+                        raw_table.dimensions.append(
+                            _RawCalc(
+                                name=col_name,
+                                expr=expr_text,
+                                line_no=expr_line_no,
+                                col_offset=expr_col_off,
+                            )
+                        )
+                        i = next_i
                     else:
                         data_type: DataType = "string"
                         is_key = False
@@ -228,19 +402,28 @@ def parse_tmdl(source: str, *, source_name: str = "<tmdl>") -> SemanticIR:
                             )
                         )
                     col_off = tline.find(rest) + rhs_off
-                    raw_table.measures.append(
-                        _RawCalc(name=m_name, expr=rhs, line_no=i + 1, col_offset=col_off)
+                    expr_text, expr_line_no, expr_col_off, next_i = _collect_calc_expr(
+                        lines, i, tindent, rhs, col_off
                     )
-                    i += 1
-                    while i < n:
-                        pline = lines[i]
-                        pstripped = pline.strip()
-                        if not pstripped or pstripped.startswith("//"):
-                            i += 1
-                            continue
-                        if _indent_level(pline) <= tindent:
-                            break
-                        i += 1
+                    if not expr_text:
+                        raise ParseError(
+                            make_diagnostic(
+                                "TMDL_INVALID_MEASURE",
+                                f"Measure '{m_name}' is missing '= <DAX>' expression",
+                                source=source_name,
+                                line=i + 1,
+                                column=1,
+                            )
+                        )
+                    raw_table.measures.append(
+                        _RawCalc(
+                            name=m_name,
+                            expr=expr_text,
+                            line_no=expr_line_no,
+                            col_offset=expr_col_off,
+                        )
+                    )
+                    i = next_i
                 elif tstripped.startswith("partition "):
                     i += 1
                     partition_lines: list[str] = []
@@ -350,6 +533,17 @@ def parse_tmdl(source: str, *, source_name: str = "<tmdl>") -> SemanticIR:
                     cardinality="many_to_one",
                 )
             )
+        elif stripped.startswith(_SKIPPABLE_TOP_LEVEL_PREFIXES):
+            i += 1
+            while i < n:
+                sline = lines[i]
+                sstripped = sline.strip()
+                if not sstripped or sstripped.startswith("//"):
+                    i += 1
+                    continue
+                if _indent_level(sline) <= top_indent:
+                    break
+                i += 1
         else:
             raise UnsupportedSemanticsError(
                 make_diagnostic(
@@ -419,3 +613,58 @@ def parse_tmdl_dir(path: Path) -> SemanticIR:
         combined_tables.extend(parsed.tables)
         combined_rels.extend(parsed.relationships)
     return SemanticIR(tables=tuple(combined_tables), relationships=tuple(combined_rels))
+
+
+def parse_tmdl_partitions(source: str, *, source_name: str = "<tmdl>") -> EtlIR:
+    """Extract safe-subset Power Query M partitions from TMDL into canonical EtlIR."""
+    lines = source.splitlines()
+    pipelines: list[EtlPipeline] = []
+    i = 0
+    n = len(lines)
+
+    while i < n:
+        line = lines[i]
+        stripped = line.strip()
+        if not stripped or stripped.startswith("//"):
+            i += 1
+            continue
+        top_indent = _indent_level(line)
+        if not stripped.startswith("table "):
+            i += 1
+            continue
+        table_name = _unquote_tmdl_name(stripped[len("table ") :])
+        i += 1
+        while i < n:
+            tline = lines[i]
+            tstripped = tline.strip()
+            if not tstripped or tstripped.startswith("//"):
+                i += 1
+                continue
+            tindent = _indent_level(tline)
+            if tindent <= top_indent:
+                break
+            if tstripped.startswith("partition ") and "= m" in tstripped:
+                i += 1
+                part_lines: list[str] = []
+                while i < n:
+                    pline = lines[i]
+                    pstripped = pline.strip()
+                    if not pstripped or pstripped.startswith("//"):
+                        i += 1
+                        continue
+                    if _indent_level(pline) <= tindent:
+                        break
+                    part_lines.append(pline)
+                    i += 1
+                m_text = _extract_partition_m_source(part_lines)
+                if m_text is not None and re.search(r"\blet\b", m_text):
+                    parsed_etl = parse_m(
+                        m_text,
+                        pipeline_name=table_name,
+                        source_name=source_name,
+                    )
+                    pipelines.extend(parsed_etl.pipelines)
+            else:
+                i += 1
+
+    return EtlIR(pipelines=tuple(pipelines))
