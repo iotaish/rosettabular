@@ -64,15 +64,17 @@
 
 ### 4.1. ETL トラック（M ⇔ Polars）
 
-1. 対応操作はソース読込（Parquet / CSV / Excel）、列選択（`Table.SelectColumns` / `select`）、行フィルタ（`Table.SelectRows` / `filter`）、型変換（`Table.TransformColumnTypes` / `cast`）、計算列追加（`Table.AddColumn` / `with_columns`）、結合（`Table.NestedJoin` + `Table.ExpandTableColumn` / `join`）、グループ集計（`Table.Group` / `group_by().agg()`）、ソート（`Table.Sort` / `sort`）である。
-1. Polars 側の入力は `pl.scan_parquet(...)`、`pl.scan_csv(...)`、`pl.read_excel(...).lazy()` から始まる宣言的メソッドチェーンを対象とする。
+1. 対応操作はソース読込（Parquet / CSV / Excel）、縦結合（`Table.Combine` / `pl.concat`）、列選択（`Table.SelectColumns` / `select`）、列名変更（`Table.RenameColumns` / `rename`）、列削除（`Table.RemoveColumns` / `drop`）、重複除去（`Table.Distinct` / `unique`）、NULL 置換（`Table.ReplaceValue` / `fill_null`）、行フィルタ（`Table.SelectRows` / `filter`）、型変換（`Table.TransformColumnTypes` / `cast`）、計算列追加（`Table.AddColumn` / `with_columns`）、結合（`Table.NestedJoin` + `Table.ExpandTableColumn` / `join`）、グループ集計（`Table.Group` / `group_by().agg()`）、ソート（`Table.Sort` / `sort`）である。
+1. 対応スカラー関数は文字列（`Text.Upper` / `to_uppercase`, `Text.Lower` / `to_lowercase`, `Text.Trim` / `strip_chars`, `Text.Combine` / `concat_str`）および日付（`Date.Year` / `dt.year`, `Date.Month` / `dt.month`, `Date.Day` / `dt.day`）である。
+1. Polars 側の入力は `pl.scan_parquet(...)`、`pl.scan_csv(...)`、`pl.read_excel(...).lazy()`、`pl.concat([...])` から始まる宣言的メソッドチェーンを対象とする。
 
 ### 4.2. セマンティックトラック（TMDL / DAX ⇔ Malloy）
 
 1. モデル構造はテーブル定義、カラム型、1 対多リレーションシップ（`many_to_one`）、ディメンション（計算列）、メジャーをサポートする。
 1. 対応する DAX / Malloy 構文は次の通り。
-   - 単純集計: `SUM`, `AVERAGE`, `COUNT`, `COUNTROWS`, `DISTINCTCOUNT`, `MIN`, `MAX`
-   - 四則演算・条件分岐: `+`, `-`, `*`, `/`, `DIVIDE`, `IF`（Malloy 側は `pick ... when ... else ...`）
+   - 単純集計: `SUM`, `AVERAGE`, `COUNT`, `COUNTROWS`, `DISTINCTCOUNT`, `MIN`, `MAX`（非 NULL カウントは Malloy `is not null` 構文を出力し、`!= null` も互換パース）
+   - 四則演算・条件分岐・NULL 判定: `+`, `-`, `*`, `/`, `DIVIDE`, `IF`, `SWITCH`（多段 `pick ... when ... else ...`）, `ISBLANK` / `NOT(ISBLANK(...))`（Malloy `is null` / `is not null`）
+   - 文字列・日付関数: `UPPER`, `LOWER`, `TRIM`, `CONCATENATE`, `YEAR`, `MONTH`, `DAY`
    - フィルタ合成: `CALCULATE(expr, KEEPFILTERS(cond))` ⇔ Malloy `where: cond`（AND 合成）
 1. 次の構文は意味論の安全な保存が不可能なため、`UnsupportedSemanticsError` を送出する。
    - `KEEPFILTERS` でラップされていないフィルタ上書きを伴う `CALCULATE`
@@ -110,10 +112,15 @@ uv run rosettabular excel-to-parquet tests/fixtures/sales.xlsx out/sales.parquet
 uv run rosettabular transpile --from m --to polars --input tests/fixtures/etl_pipeline.m --output out/pipeline.py
 uv run rosettabular transpile --from tmdl --to malloy --input tests/fixtures/semantic_model.tmdl --output out/model.malloy
 
-# Canonical IR の JSON ダンプ・生成物検証
+# 移行カバレッジ・非対応構文診断（テキストまたは JSON）
+uv run rosettabular audit --input path/to/model.pbix
+uv run rosettabular audit --input path/to/model.pbix --json --output out/audit.json
+
+# Canonical IR の JSON ダンプ・生成物検証・バージョン確認
 uv run rosettabular inspect-ir --from tmdl --input tests/fixtures/semantic_model.tmdl
 uv run rosettabular validate --format polars --input out/pipeline.py
 uv run rosettabular validate --format malloy --input out/model.malloy
+uv run rosettabular --version
 ```
 
 ## 7. 開発・検証コマンド
