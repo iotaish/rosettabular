@@ -29,6 +29,7 @@ from rosettabular.projects.excel_project import read_excel_project, write_excel_
 from rosettabular.projects.pbip_project import read_pbip_project, write_pbip_project
 from rosettabular.projects.pbit_project import read_pbit, write_pbit
 from rosettabular.projects.pbix_project import extract_from_pbixray_model, read_pbix
+from rosettabular.projects.pbix_write import write_pbix_project
 from rosettabular.projects.python_project import read_python_project, write_python_project
 
 __all__ = [
@@ -60,5 +61,6 @@ __all__ = [
     "write_excel_project",
     "write_pbip_project",
     "write_pbit",
+    "write_pbix_project",
     "write_python_project",
 ]

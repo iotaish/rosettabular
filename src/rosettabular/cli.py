@@ -12,7 +12,7 @@ import typer
 from rosettabular import __version__
 from rosettabular.emitters import compile_malloy, emit_m, emit_malloy, emit_polars, emit_tmdl
 from rosettabular.io import excel_to_parquet as convert_excel_to_parquet
-from rosettabular.ir import DataType, EmitError, ProjectIR, RosettabularError, make_diagnostic
+from rosettabular.ir import DataType, ProjectIR, RosettabularError
 from rosettabular.parsers import parse_m, parse_malloy, parse_polars, parse_tmdl
 from rosettabular.projects import (
     audit_project,
@@ -26,6 +26,7 @@ from rosettabular.projects import (
     write_excel_project,
     write_pbip_project,
     write_pbit,
+    write_pbix_project,
     write_python_project,
 )
 
@@ -298,7 +299,7 @@ def _detect_project_format(input_path: Path) -> ProjectFormat:
 def project_cmd(
     target_format: Annotated[
         ProjectFormat,
-        typer.Option("--to", help="Target project format (python, pbip, pbit, excel)."),
+        typer.Option("--to", help="Target project format (python, pbip, pbit, excel, pbix)."),
     ],
     input_path: Annotated[
         Path,
@@ -319,17 +320,6 @@ def project_cmd(
     """Transpile an entire Excel / Power BI / uv Python project via ProjectBundle."""
     if not input_path.exists():
         typer.echo(f"Error: input path not found: {input_path}", err=True)
-        raise typer.Exit(code=1)
-
-    if target_format == "pbix":
-        err = EmitError(
-            make_diagnostic(
-                "PBIX_WRITE_UNSUPPORTED",
-                "Writing compressed .pbix binaries is not supported on non-Windows runtimes",
-                hint="Power BI への書き出しは --to pbip または --to pbit を使用してください",
-            )
-        )
-        typer.echo(str(err), err=True)
         raise typer.Exit(code=1)
 
     resolved_from = (
@@ -353,6 +343,8 @@ def project_cmd(
             written = write_pbip_project(bundle, output_path)
         elif target_format == "pbit":
             written = write_pbit(bundle, output_path)
+        elif target_format == "pbix":
+            written = write_pbix_project(bundle, output_path)
         else:
             written = write_excel_project(bundle, output_path)
     except RosettabularError as exc:
