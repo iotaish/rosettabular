@@ -391,3 +391,32 @@ def test_m_source_navigation_unsupported_forms() -> None:
     with pytest.raises(UnsupportedSemanticsError) as exc:
         parse_m(bad3, source_name="bad3.m")
     assert exc.value.diagnostic.code == "M_UNSUPPORTED_PROMOTE_HEADERS"
+
+
+def test_m_cloud_source_dedicated_diagnostic() -> None:
+    # Cloud source nested inside Excel.Workbook (real-world Risk table pattern).
+    cloud_m = (
+        "let\n"
+        '    Source = Excel.Workbook(AzureStorage.BlobContents("https://example.blob.core.windows.net/demo.xlsx"), null, true),\n'
+        '    Sheet1_Sheet = Source{[Item="Sheet1",Kind="Sheet"]}[Data]\n'
+        "in\n"
+        "    Sheet1_Sheet\n"
+    )
+    with pytest.raises(UnsupportedSemanticsError) as exc:
+        parse_m(cloud_m, source_name="cloud.m")
+    assert exc.value.diagnostic.code == "M_UNSUPPORTED_CLOUD_SOURCE"
+    assert "download the data manually" in exc.value.diagnostic.message
+    assert exc.value.diagnostic.span is not None
+    assert exc.value.diagnostic.span.line == 2
+
+    # Cloud source as a direct binding RHS.
+    direct_m = 'let\n    Source = Web.Contents("https://example.com/data")\nin\n    Source\n'
+    with pytest.raises(UnsupportedSemanticsError) as exc:
+        parse_m(direct_m, source_name="cloud2.m")
+    assert exc.value.diagnostic.code == "M_UNSUPPORTED_CLOUD_SOURCE"
+
+    # Unknown (non-cloud) source functions keep the generic syntax error.
+    unknown_m = 'let\n    Source = Excel.Workbook(Foo.Contents("x"), null, true)\nin\n    Source\n'
+    with pytest.raises(ParseError) as exc:
+        parse_m(unknown_m, source_name="unknown.m")
+    assert exc.value.diagnostic.code == "M_SYNTAX_ERROR"

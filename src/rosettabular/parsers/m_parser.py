@@ -93,6 +93,31 @@ _M_SCALAR_FUNC_MAP: dict[str, EtlFuncName] = {
     "Date.Day": "day",
 }
 
+_M_CLOUD_SOURCE_FUNCS: frozenset[str] = frozenset(
+    {
+        "ActiveDirectory.Domains",
+        "AnalysisServices.Databases",
+        "AzureStorage.BlobContents",
+        "AzureStorage.Blobs",
+        "AzureStorage.DataLakeContents",
+        "AzureStorage.FileContents",
+        "GoogleBigQuery.Database",
+        "Hdfs.Contents",
+        "OData.Feed",
+        "Odbc.DataSource",
+        "Odbc.Query",
+        "OleDb.DataSource",
+        "OleDb.Query",
+        "Salesforce.Data",
+        "SharePoint.Contents",
+        "SharePoint.Files",
+        "Sql.Database",
+        "Sql.Databases",
+        "Web.BrowserContents",
+        "Web.Contents",
+    }
+)
+
 _M_ESCAPE_CODES: dict[str, str] = {
     "lf": "\n",
     "cr": "\r",
@@ -698,6 +723,18 @@ class _MParser:
             )
         func_name = tok.value
 
+        if func_name in _M_CLOUD_SOURCE_FUNCS:
+            raise UnsupportedSemanticsError(
+                make_diagnostic(
+                    "M_UNSUPPORTED_CLOUD_SOURCE",
+                    f"Cloud/external source '{func_name}' is outside the safe subset; "
+                    "download the data manually and reference a local file via "
+                    "File.Contents instead",
+                    source=self._source_name,
+                    line=tok.line,
+                    column=tok.column,
+                )
+            )
         if func_name == "Parquet.Document":
             return self._parse_parquet_source()
         if func_name == "Csv.Document":
@@ -745,11 +782,23 @@ class _MParser:
         )
 
     def _parse_file_contents(self) -> str:
-        tok = self._expect("IDENT", "File.Contents")
+        tok = self._peek()
+        if tok.kind == "IDENT" and tok.value in _M_CLOUD_SOURCE_FUNCS:
+            raise UnsupportedSemanticsError(
+                make_diagnostic(
+                    "M_UNSUPPORTED_CLOUD_SOURCE",
+                    f"Cloud/external source '{tok.value}' is outside the safe subset; "
+                    "download the data manually and reference a local file via "
+                    "File.Contents instead",
+                    source=self._source_name,
+                    line=tok.line,
+                    column=tok.column,
+                )
+            )
+        self._expect("IDENT", "File.Contents")
         self._expect("OP", "(")
         path_tok = self._expect("STRING")
         self._expect("OP", ")")
-        _ = tok
         return path_tok.value
 
     def _parse_parquet_source(self) -> SourceStep:
