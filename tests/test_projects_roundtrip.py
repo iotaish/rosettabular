@@ -1306,3 +1306,80 @@ def test_pbit_pbip_python_edge_cases_and_cli_fixes(tmp_path: Path) -> None:
     assert r_diag.exit_code == 0, r_diag.output
     assert "[EXCEL_MEASURE_STATIC_FALLBACK]" in r_diag.output
     assert "UserWarning" not in r_diag.output
+
+
+def test_cli_validate_malloy_generated_python_project_and_non_clobber(tmp_path: Path) -> None:
+    """CLI validate works on generated Python project and never overwrites model.malloy."""
+    py_dir = tmp_path / "py_val"
+    write_python_project(_sample_bundle("val_non_clobber"), py_dir)
+    model_path = py_dir / "semantic" / "model.malloy"
+    original_bytes = model_path.read_bytes()
+
+    r1 = runner.invoke(app, ["validate", "--format", "malloy", "--input", str(model_path)])
+    assert r1.exit_code == 0, r1.output
+
+    other_path = py_dir / "semantic" / "other.malloy"
+    other_path.write_text(
+        "source: products_copy is duckdb.table('data/products.parquet')\n",
+        encoding="utf-8",
+    )
+    r2 = runner.invoke(app, ["validate", "--format", "malloy", "--input", str(other_path)])
+    assert r2.exit_code == 0, r2.output
+    assert model_path.read_bytes() == original_bytes
+    assert not list(py_dir.glob(".rosettabular_tmp_*.malloy"))
+    assert not list((py_dir / "semantic").glob(".rosettabular_tmp_*.malloy"))
+
+
+def test_excel_write_cross_table_sumifs_falls_back_to_static(tmp_path: Path) -> None:
+    """Cross-table FilteredExpr measures must fall back to static values instead of broken SUMIFS."""
+    base = _sample_bundle("cross_table_excel")
+    cross_measure = MeasureIR(
+        name="books_sales",
+        expr=FilteredExpr(
+            expr=AggExpr(func="sum", column=ColumnExpr(column="amount")),
+            filters=(
+                SemanticBinaryExpr(
+                    op="eq",
+                    left=ColumnExpr(column="category", table="products"),
+                    right=SemanticLiteralExpr(value="Books"),
+                ),
+            ),
+        ),
+    )
+    updated_tables = tuple(
+        TableIR(
+            name=t.name,
+            source_path=t.source_path,
+            columns=t.columns,
+            primary_key=t.primary_key,
+            dimensions=t.dimensions,
+            measures=(*t.measures, cross_measure) if t.name == "sales" else t.measures,
+        )
+        for t in base.ir.semantic.tables
+    )
+    bundle = ProjectBundle(
+        ir=ProjectIR(
+            name=base.ir.name,
+            etl=base.ir.etl,
+            semantic=SemanticIR(
+                tables=updated_tables, relationships=base.ir.semantic.relationships
+            ),
+        ),
+        data_tables=base.data_tables,
+    )
+    xlsx_path = tmp_path / "cross_table.xlsx"
+    notes: list[Any] = []
+    write_excel_project(bundle, xlsx_path, diagnostics=notes)
+
+    fallbacks = [d for d in notes if d.code == "EXCEL_MEASURE_STATIC_FALLBACK"]
+    assert any("books_sales" in d.message for d in fallbacks), notes
+
+    wb = openpyxl.load_workbook(xlsx_path, data_only=False)
+    try:
+        summary_map = {
+            (r[0], r[1]): r[2] for r in wb["Summary"].iter_rows(min_row=2, values_only=True)
+        }
+    finally:
+        wb.close()
+    assert isinstance(summary_map[("sales", "books_sales")], (int, float))
+    assert summary_map[("sales", "books_sales")] == pytest.approx(300.0)

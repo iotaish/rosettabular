@@ -34,7 +34,7 @@ from rosettabular.ir import (
     SourceStep,
     TableIR,
 )
-from rosettabular.projects import ProjectBundle, write_pbix_project
+from rosettabular.projects import ProjectBundle, audit_project, read_pbix, write_pbix_project
 
 pbix_mcp = pytest.importorskip("pbix_mcp", reason="optional 'pbix' extra not installed")
 pbixray = pytest.importorskip("pbixray")
@@ -369,3 +369,43 @@ def test_pbix_write_auto_orient_false_and_atomic_error_preservation(
         write_pbix_project(bundle, missing_dir / "out.pbix", diagnostics=[])
     assert deps_exc.value.diagnostic.code == "PBIX_WRITE_DEPS_MISSING"
     assert not missing_dir.exists()
+
+
+def test_write_pbix_project_read_pbix_roundtrip(tmp_path: Path) -> None:
+    """Generated .pbix must read back cleanly via read_pbix (including 3-arg TransformColumnTypes)."""
+    bundle = _sample_bundle()
+    out = tmp_path / "roundtrip.pbix"
+    write_pbix_project(bundle, out, diagnostics=[])
+
+    loaded = read_pbix(out)
+    assert [t.name for t in loaded.ir.semantic.tables] == ["products", "sales"]
+    assert {p.name for p in loaded.ir.etl.pipelines} == {"products", "sales"}
+
+    sales_tbl = next(t for t in loaded.ir.semantic.tables if t.name == "sales")
+    assert {m.name for m in sales_tbl.measures} == {"Total Amount", "Order Count"}
+    assert len(loaded.ir.semantic.relationships) == 1
+    rel = loaded.ir.semantic.relationships[0]
+    assert (rel.from_table, rel.from_column, rel.to_table, rel.to_column) == (
+        "sales",
+        "product_id",
+        "products",
+        "product_id",
+    )
+    assert loaded.data_tables["products"].height == 2
+    assert loaded.data_tables["sales"].height == 2
+    assert set(loaded.data_tables["sales"].columns) >= {"order_id", "product_id", "amount"}
+
+
+def test_write_pbix_project_audit_full_coverage(tmp_path: Path) -> None:
+    """Generated .pbix must pass audit_project with 100% ETL, measure, and relationship coverage."""
+    bundle = _sample_bundle()
+    out = tmp_path / "audit.pbix"
+    write_pbix_project(bundle, out, diagnostics=[])
+
+    report = audit_project(out)
+    assert report.format == "pbix"
+    assert report.summary.unsupported == 0, report
+    assert report.summary.coverage_ratio == 1.0
+    assert report.by_category["etl"].coverage_ratio == 1.0
+    assert report.by_category["measure"].coverage_ratio == 1.0
+    assert report.by_category["relationship"].coverage_ratio == 1.0
