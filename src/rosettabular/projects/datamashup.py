@@ -19,6 +19,7 @@ import struct
 import uuid
 import xml.etree.ElementTree as ET
 import zipfile
+import zlib
 from pathlib import Path
 
 from rosettabular.ir.diagnostics import ParseError, RosettabularError, make_diagnostic
@@ -136,6 +137,16 @@ def decode_datamashup_bytes(raw: bytes, *, source_name: str = "<datamashup>") ->
                 column=1,
             )
         ) from exc
+    except (UnicodeDecodeError, zlib.error, KeyError) as exc:
+        raise ParseError(
+            make_diagnostic(
+                "DATAMASHUP_DECODE_ERROR",
+                f"Failed to decode DataMashup stream: {exc}",
+                source=source_name,
+                line=1,
+                column=1,
+            )
+        ) from exc
 
 
 def _find_mashup_item(zf: zipfile.ZipFile) -> tuple[str | None, str | None]:
@@ -149,7 +160,11 @@ def _find_mashup_item(zf: zipfile.ZipFile) -> tuple[str | None, str | None]:
         except ET.ParseError:
             continue
         for elem in root.iter():
-            if elem.tag.endswith("DataMashup") and elem.text and elem.text.strip():
+            if (
+                elem.tag in {f"{{{_MASHUP_NS}}}DataMashup", "DataMashup"}
+                and elem.text
+                and elem.text.strip()
+            ):
                 return (name, elem.text.strip())
     return (None, None)
 
@@ -167,8 +182,19 @@ def extract_m_from_xlsx(xlsx_path: Path | str) -> str | None:
                 column=1,
             )
         )
-    with zipfile.ZipFile(path, mode="r") as zf:
-        item_name, b64_text = _find_mashup_item(zf)
+    try:
+        with zipfile.ZipFile(path, mode="r") as zf:
+            item_name, b64_text = _find_mashup_item(zf)
+    except (zipfile.BadZipFile, UnicodeDecodeError, zlib.error, KeyError, OSError) as exc:
+        raise ParseError(
+            make_diagnostic(
+                "DATAMASHUP_BAD_ZIP",
+                f"Failed to read DataMashup from '{path}': {exc}",
+                source=str(path),
+                line=1,
+                column=1,
+            )
+        ) from exc
     if item_name is None or b64_text is None:
         return None
     try:
@@ -232,9 +258,20 @@ def embed_m_into_xlsx(xlsx_path: Path | str, m_code: str) -> None:
     path = Path(xlsx_path)
     mashup_xml = _build_mashup_xml(m_code)
 
-    with zipfile.ZipFile(path, mode="r") as src_z:
-        entries = {name: src_z.read(name) for name in src_z.namelist()}
-        existing_item, _ = _find_mashup_item(src_z)
+    try:
+        with zipfile.ZipFile(path, mode="r") as src_z:
+            entries = {name: src_z.read(name) for name in src_z.namelist()}
+            existing_item, _ = _find_mashup_item(src_z)
+    except (zipfile.BadZipFile, UnicodeDecodeError, zlib.error, KeyError, OSError) as exc:
+        raise ParseError(
+            make_diagnostic(
+                "DATAMASHUP_BAD_ZIP",
+                f"Failed to read Excel archive '{path}' for DataMashup embedding: {exc}",
+                source=str(path),
+                line=1,
+                column=1,
+            )
+        ) from exc
 
     if existing_item is not None:
         entries[existing_item] = mashup_xml

@@ -3,19 +3,21 @@
 from __future__ import annotations
 
 import datetime as dt
+import os
 import re
 import tempfile
 import warnings
 import zipfile
 from dataclasses import dataclass
 from decimal import Decimal
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import duckdb
 import openpyxl
 import polars as pl
 from openpyxl.utils import get_column_letter, range_boundaries
 from openpyxl.worksheet.table import Table, TableStyleInfo
+from openpyxl.worksheet.worksheet import Worksheet
 
 from rosettabular.emitters import (
     compile_malloy,
@@ -24,20 +26,32 @@ from rosettabular.emitters import (
     emit_m,
     emit_malloy,
 )
+from rosettabular.io.excel_to_parquet import _coerce_value
 from rosettabular.ir import (
     AddColumnStep,
+    BinaryExpr,
+    CastExpr,
+    ColumnRefExpr,
     DataType,
     Diagnostic,
+    EmitError,
     EtlExpr,
     EtlIR,
     EtlPipeline,
+    FuncCallExpr,
+    IfExpr,
+    IsNullExpr,
+    LiteralExpr,
+    LiteralTableStep,
     MeasureIR,
+    ParseError,
     ProjectIR,
     RosettabularError,
     SemanticExpr,
     SemanticIR,
     SourceStep,
     TableIR,
+    UnaryExpr,
     make_diagnostic,
 )
 from rosettabular.parsers import (
@@ -51,17 +65,125 @@ from rosettabular.projects.bundle import (
     ensure_bundle_layers,
     infer_table_ir_from_df,
     ir_dtype_to_polars,
+    safe_child_path,
 )
 from rosettabular.projects.datamashup import embed_m_into_xlsx, extract_m_from_xlsx
 from rosettabular.projects.pbix_project import read_pbix
 
 _SIMPLE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_INVALID_EXCEL_SHEET_CHARS_RE = re.compile(r"[\\/*?:\[\]]")
+_MALLOY_RESERVED_KEYWORDS: frozenset[str] = frozenset(
+    {
+        "accept",
+        "aggregate",
+        "all",
+        "and",
+        "as",
+        "asc",
+        "avg",
+        "boolean",
+        "by",
+        "connection",
+        "count",
+        "date",
+        "day",
+        "days",
+        "declare",
+        "desc",
+        "dimension",
+        "else",
+        "except",
+        "extend",
+        "false",
+        "from",
+        "group_by",
+        "having",
+        "hour",
+        "hours",
+        "import",
+        "is",
+        "join_cross",
+        "join_many",
+        "join_one",
+        "limit",
+        "max",
+        "measure",
+        "min",
+        "minute",
+        "minutes",
+        "month",
+        "months",
+        "nest",
+        "not",
+        "now",
+        "null",
+        "number",
+        "on",
+        "or",
+        "order",
+        "order_by",
+        "pick",
+        "primary_key",
+        "project",
+        "quarter",
+        "quarters",
+        "query",
+        "rename",
+        "run",
+        "second",
+        "seconds",
+        "select",
+        "source",
+        "sql",
+        "string",
+        "sum",
+        "table",
+        "then",
+        "timestamp",
+        "timezone",
+        "top",
+        "true",
+        "view",
+        "week",
+        "weeks",
+        "when",
+        "where",
+        "with",
+        "year",
+        "years",
+    }
+)
 
 
 def _quote_malloy_ident(name: str) -> str:
-    if _SIMPLE_IDENT_RE.match(name):
+    if _SIMPLE_IDENT_RE.match(name) and name.lower() not in _MALLOY_RESERVED_KEYWORDS:
         return name
     return f"`{name}`"
+
+
+def _collect_etl_column_refs(expr: EtlExpr) -> set[str]:
+    if isinstance(expr, ColumnRefExpr):
+        return {expr.name}
+    if isinstance(expr, LiteralExpr):
+        return set()
+    if isinstance(expr, BinaryExpr):
+        return _collect_etl_column_refs(expr.left) | _collect_etl_column_refs(expr.right)
+    if isinstance(expr, UnaryExpr):
+        return _collect_etl_column_refs(expr.operand)
+    if isinstance(expr, IfExpr):
+        return (
+            _collect_etl_column_refs(expr.condition)
+            | _collect_etl_column_refs(expr.then_expr)
+            | _collect_etl_column_refs(expr.else_expr)
+        )
+    if isinstance(expr, (CastExpr, IsNullExpr)):
+        return _collect_etl_column_refs(expr.expr)
+    if isinstance(expr, FuncCallExpr):
+        refs: set[str] = set()
+        for arg in expr.args:
+            refs |= _collect_etl_column_refs(arg)
+        return refs
+    return set()
 
 
 def _infer_dtype(values: list[object]) -> DataType:
@@ -76,10 +198,10 @@ def _infer_dtype(values: list[object]) -> DataType:
         return "float64"
     if all(isinstance(v, Decimal) for v in non_null):
         return "decimal"
-    if all(isinstance(v, dt.datetime) for v in non_null):
-        return "datetime"
-    if all(isinstance(v, dt.date) for v in non_null):
+    if all(isinstance(v, dt.date) and not isinstance(v, dt.datetime) for v in non_null):
         return "date"
+    if all(isinstance(v, dt.date) for v in non_null):
+        return "datetime"
     return "string"
 
 
@@ -123,37 +245,58 @@ def _skip_diagnostic(exc: RosettabularError, context: str) -> Diagnostic:
     )
 
 
+@dataclass(frozen=True)
+class _SheetTableMeta:
+    """Metadata derived from ListObject tables on a single worksheet."""
+
+    table_key: str
+    totals_rows: frozenset[int]
+
+
 def _scan_workbook_formulas(
     wb: openpyxl.Workbook,
 ) -> tuple[
     list[_ComputedColumn],
     list[_SummaryMeasure],
     dict[str, set[int]],
+    dict[str, _SheetTableMeta],
     list[Diagnostic],
 ]:
     """Scan a formula-view workbook for tables, calculated columns, and Summary formulas.
 
-    Returns ``(computed_columns, summary_measures, drop_columns, diagnostics)`` where
-    ``drop_columns`` maps sheet titles to 1-based column indices that must be excluded
+    Returns ``(computed_columns, summary_measures, drop_columns, sheet_meta, diagnostics)``
+    where ``drop_columns`` maps sheet titles to 1-based column indices that must be excluded
     from the static-value DataFrame (they are represented in the IR instead).
     Unparseable formulas are collected as warning diagnostics and skipped.
     """
     computed: list[_ComputedColumn] = []
     measures: list[_SummaryMeasure] = []
     drop_columns: dict[str, set[int]] = {}
+    sheet_meta: dict[str, _SheetTableMeta] = {}
     diagnostics: list[Diagnostic] = []
 
     for ws in wb.worksheets:
         handled: set[tuple[int, int]] = set()
+        totals_row_indices: set[int] = set()
+        sheet_tables = list(ws.tables.values())
+        primary_table_key = ws.title
+        if len(sheet_tables) == 1:
+            only_tbl = sheet_tables[0]
+            only_bounds = range_boundaries(only_tbl.ref)
+            only_min_row = only_bounds[1] or 1
+            only_header_rows = only_tbl.headerRowCount if only_tbl.headerRowCount is not None else 1
+            candidate_name = (only_tbl.displayName or only_tbl.name or "").strip()
+            if only_min_row == 1 and only_header_rows == 1 and candidate_name:
+                primary_table_key = candidate_name
 
-        for tbl in ws.tables.values():
+        for tbl in sheet_tables:
             bounds = range_boundaries(tbl.ref)
             min_col = bounds[0] or 1
             min_row = bounds[1] or 1
             max_col = bounds[2] or min_col
             max_row = bounds[3] or min_row
-            header_rows = tbl.headerRowCount or 1
-            totals_rows = tbl.totalsRowCount or 0
+            header_rows = tbl.headerRowCount if tbl.headerRowCount is not None else 1
+            totals_rows = tbl.totalsRowCount if tbl.totalsRowCount is not None else 0
             table_name = tbl.displayName or tbl.name
             if min_row != 1 or header_rows != 1:
                 diagnostics.append(
@@ -179,6 +322,11 @@ def _scan_workbook_formulas(
             ]
             first_data_row = min_row + header_rows
             last_data_row = max_row - totals_rows
+            if totals_rows > 0:
+                for tr in range(max(first_data_row, last_data_row + 1), max_row + 1):
+                    totals_row_indices.add(tr)
+                    for c in range(min_col, max_col + 1):
+                        handled.add((tr, c))
             for c in range(min_col, max_col + 1):
                 data_rows = list(range(first_data_row, last_data_row + 1))
                 cells = [ws.cell(row=r, column=c) for r in data_rows]
@@ -233,6 +381,11 @@ def _scan_workbook_formulas(
                     )
                 )
                 drop_columns.setdefault(ws.title, set()).add(c)
+
+        sheet_meta[ws.title] = _SheetTableMeta(
+            table_key=primary_table_key,
+            totals_rows=frozenset(totals_row_indices),
+        )
 
         if ws.title == "Summary":
             header_values = [ws.cell(row=1, column=c).value for c in (1, 2, 3)]
@@ -308,7 +461,7 @@ def _scan_workbook_formulas(
                         )
                     )
 
-    return (computed, measures, drop_columns, diagnostics)
+    return (computed, measures, drop_columns, sheet_meta, diagnostics)
 
 
 def _attach_computed_columns(
@@ -446,11 +599,18 @@ def _recover_anonymous_pipeline_name(etl_ir: EtlIR, data_tables: dict[str, pl.Da
     if pipe.name != "main":
         return etl_ir
     source_steps = [s for s in pipe.steps if isinstance(s, SourceStep)]
-    if len(source_steps) != 1:
-        return etl_ir
-    stem = Path(source_steps[0].path).stem
-    if stem in data_tables:
-        return EtlIR(pipelines=(EtlPipeline(name=stem, steps=pipe.steps),))
+    if len(source_steps) == 1:
+        stem = PureWindowsPath(source_steps[0].path).stem
+        if stem in data_tables:
+            return EtlIR(pipelines=(EtlPipeline(name=stem, steps=pipe.steps),))
+    if (
+        not source_steps
+        and pipe.steps
+        and isinstance(pipe.steps[0], LiteralTableStep)
+        and len(data_tables) == 1
+    ):
+        only_table = next(iter(data_tables))
+        return EtlIR(pipelines=(EtlPipeline(name=only_table, steps=pipe.steps),))
     return etl_ir
 
 
@@ -479,17 +639,40 @@ def read_excel_project(xlsx_path: Path | str) -> ProjectBundle:
     computed: list[_ComputedColumn] = []
     summary_measures: list[_SummaryMeasure] = []
     drop_columns: dict[str, set[int]] = {}
-    wb_formulas = openpyxl.load_workbook(path, data_only=False)
+    sheet_meta: dict[str, _SheetTableMeta] = {}
     try:
-        computed, summary_measures, drop_columns, scan_diagnostics = _scan_workbook_formulas(
-            wb_formulas
+        wb_formulas = openpyxl.load_workbook(path, data_only=False)
+    except Exception as exc:
+        raise ParseError(
+            make_diagnostic(
+                "EXCEL_READ_ERROR",
+                f"Failed to read Excel workbook '{path}': {exc}",
+                source=str(path),
+                line=1,
+                column=1,
+            )
+        ) from exc
+    try:
+        computed, summary_measures, drop_columns, sheet_meta, scan_diagnostics = (
+            _scan_workbook_formulas(wb_formulas)
         )
         diagnostics.extend(scan_diagnostics)
     finally:
         wb_formulas.close()
 
     data_tables: dict[str, pl.DataFrame] = {}
-    wb = openpyxl.load_workbook(path, data_only=True, read_only=True)
+    try:
+        wb = openpyxl.load_workbook(path, data_only=True, read_only=True)
+    except Exception as exc:
+        raise ParseError(
+            make_diagnostic(
+                "EXCEL_READ_ERROR",
+                f"Failed to read Excel workbook '{path}': {exc}",
+                source=str(path),
+                line=1,
+                column=1,
+            )
+        ) from exc
     try:
         for ws in wb.worksheets:
             rows_iter = ws.iter_rows(values_only=True)
@@ -497,23 +680,51 @@ def read_excel_project(xlsx_path: Path | str) -> ProjectBundle:
             if header_row is None or all(cell is None for cell in header_row):
                 continue
             headers = [str(cell).strip() if cell is not None else "" for cell in header_row]
+            while headers and headers[-1] == "":
+                headers.pop()
+            if not headers:
+                continue
             # Skip generated Summary sheets when reading data tables back.
             if ws.title == "Summary" and headers == ["table", "measure", "value"]:
                 continue
             if any(h == "" for h in headers):
                 continue
-            raw_rows = [row for row in rows_iter if not all(cell is None for cell in row)]
+            meta = sheet_meta.get(ws.title)
+            totals_set = meta.totals_rows if meta is not None else frozenset()
+            raw_rows: list[tuple[int, tuple[object, ...]]] = []
+            for row_idx, row in enumerate(rows_iter, start=2):
+                if row_idx in totals_set:
+                    continue
+                if all(cell is None for cell in row[: len(headers)]):
+                    continue
+                raw_rows.append((row_idx, row))
             drop = drop_columns.get(ws.title, set())
             series_list: list[pl.Series] = []
             for idx, name in enumerate(headers):
                 if (idx + 1) in drop:
                     continue
-                col_vals: list[object] = [row[idx] if idx < len(row) else None for row in raw_rows]
+                col_vals: list[object] = [
+                    row[idx] if idx < len(row) else None for _, row in raw_rows
+                ]
                 dtype = _infer_dtype(col_vals)
+                coerced = [
+                    _coerce_value(
+                        row[idx] if idx < len(row) else None,
+                        dtype,
+                        source=f"{path}:{ws.title}",
+                        row_num=row_idx,
+                        col_num=idx + 1,
+                        column_name=name,
+                    )
+                    for row_idx, row in raw_rows
+                ]
                 series_list.append(
-                    pl.Series(name=name, values=col_vals, dtype=ir_dtype_to_polars(dtype))
+                    pl.Series(name=name, values=coerced, dtype=ir_dtype_to_polars(dtype))
                 )
-            data_tables[ws.title] = pl.DataFrame(series_list)
+            table_key = meta.table_key if meta is not None else ws.title
+            if table_key in data_tables:
+                table_key = ws.title
+            data_tables[table_key] = pl.DataFrame(series_list)
     finally:
         wb.close()
 
@@ -524,12 +735,40 @@ def read_excel_project(xlsx_path: Path | str) -> ProjectBundle:
         etl_ir = _recover_anonymous_pipeline_name(etl_ir, data_tables)
     etl_ir = _attach_computed_columns(etl_ir, computed, diagnostics)
 
+    try:
+        has_pp = _has_powerpivot_model(path)
+    except (zipfile.BadZipFile, OSError, KeyError) as exc:
+        raise ParseError(
+            make_diagnostic(
+                "EXCEL_READ_ERROR",
+                f"Failed to inspect Excel archive '{path}': {exc}",
+                source=str(path),
+                line=1,
+                column=1,
+            )
+        ) from exc
+
     semantic_ir = SemanticIR()
-    if _has_powerpivot_model(path):
+    if has_pp:
         pp_bundle = read_pbix(path)
-        semantic_ir = pp_bundle.ir.semantic
+        for tname, pp_df in pp_bundle.data_tables.items():
+            data_tables.setdefault(tname, pp_df)
+        merged_tables = _attach_summary_measures(
+            pp_bundle.ir.semantic.tables, summary_measures, diagnostics
+        )
+        semantic_ir = SemanticIR(
+            tables=merged_tables,
+            relationships=pp_bundle.ir.semantic.relationships,
+        )
         if not etl_ir.pipelines and pp_bundle.ir.etl.pipelines:
             etl_ir = pp_bundle.ir.etl
+        elif pp_bundle.ir.etl.pipelines:
+            existing_pipe_names = {p.name for p in etl_ir.pipelines}
+            extra_pipes = tuple(
+                p for p in pp_bundle.ir.etl.pipelines if p.name not in existing_pipe_names
+            )
+            if extra_pipes:
+                etl_ir = EtlIR(pipelines=(*etl_ir.pipelines, *extra_pipes))
     else:
         tables = tuple(
             infer_table_ir_from_df(name, df, f"data/{name}.parquet")
@@ -559,7 +798,7 @@ def _compute_summary_rows(bundle: ProjectBundle) -> list[tuple[str, str, object]
         tmp = Path(td)
         abs_paths: dict[str, Path] = {}
         for tname, df in bundle.data_tables.items():
-            pq = tmp / f"{tname}.parquet"
+            pq = safe_child_path(tmp, f"{tname}.parquet", label="table")
             df.write_parquet(pq)
             abs_paths[tname] = pq
 
@@ -606,6 +845,81 @@ def _compute_summary_rows(bundle: ProjectBundle) -> list[tuple[str, str, object]
     return rows
 
 
+def _write_literal_cell(
+    ws: Worksheet,
+    row: int,
+    column: int,
+    value: object,
+    *,
+    sheet_name: str,
+    col_name: str,
+    tz_warned: set[tuple[str, str]],
+    notes: list[Diagnostic],
+) -> None:
+    """Write a literal cell value, preserving leading '=' strings and normalizing tz-aware datetimes."""
+    cell = ws.cell(row=row, column=column)
+    if isinstance(value, dt.datetime) and value.tzinfo is not None:
+        if (sheet_name, col_name) not in tz_warned:
+            tz_warned.add((sheet_name, col_name))
+            notes.append(
+                make_diagnostic(
+                    "EXCEL_TIMEZONE_NORMALIZED",
+                    f"Timezone-aware datetime values in '{sheet_name}.{col_name}' were "
+                    "normalized to naive UTC for Excel output",
+                    severity="warning",
+                    source=f"{sheet_name}.{col_name}",
+                    line=1,
+                    column=1,
+                )
+            )
+        value = value.astimezone(dt.timezone.utc).replace(tzinfo=None)
+    cell.value = value  # type: ignore[assignment]
+    if isinstance(value, str) and value.startswith("="):
+        cell.data_type = "s"
+
+
+def _validate_excel_sheet_names(table_names: list[str], *, source: str) -> None:
+    seen_lower: dict[str, str] = {}
+    for table_name in table_names:
+        if table_name.casefold() == "summary":
+            raise EmitError(
+                make_diagnostic(
+                    "EXCEL_RESERVED_SHEET_NAME",
+                    f"Data table name '{table_name}' collides with reserved 'Summary' worksheet",
+                    source=source,
+                    line=1,
+                    column=1,
+                )
+            )
+        if (
+            not table_name
+            or len(table_name) > 31
+            or _INVALID_EXCEL_SHEET_CHARS_RE.search(table_name) is not None
+        ):
+            raise EmitError(
+                make_diagnostic(
+                    "EXCEL_INVALID_SHEET_NAME",
+                    f"Invalid Excel worksheet name {table_name!r} "
+                    "(must be 1..31 chars and cannot contain \\ / * ? : [ ])",
+                    source=source,
+                    line=1,
+                    column=1,
+                )
+            )
+        lowered = table_name.casefold()
+        if lowered in seen_lower:
+            raise EmitError(
+                make_diagnostic(
+                    "EXCEL_INVALID_SHEET_NAME",
+                    f"Worksheet name collision between '{seen_lower[lowered]}' and '{table_name}'",
+                    source=source,
+                    line=1,
+                    column=1,
+                )
+            )
+        seen_lower[lowered] = table_name
+
+
 def write_excel_project(
     bundle: ProjectBundle,
     xlsx_path: Path | str,
@@ -624,9 +938,10 @@ def write_excel_project(
     otherwise they are emitted as Python warnings.
     """
     out = Path(xlsx_path)
-    out.parent.mkdir(parents=True, exist_ok=True)
     normalized = ensure_bundle_layers(bundle, data_dir_prefix="data")
+    _validate_excel_sheet_names(list(normalized.data_tables.keys()), source=str(out))
     notes: list[Diagnostic] = []
+    tz_warned: set[tuple[str, str]] = set()
 
     def note(code: str, message: str, *, source: str = "") -> None:
         notes.append(
@@ -634,149 +949,250 @@ def write_excel_project(
         )
 
     wb = openpyxl.Workbook()
-    default_ws = wb.active
-    first_sheet_used = False
-    valid_table_names: set[str] = set()
+    tmp_path: Path | None = None
+    try:
+        default_ws = wb.active
+        first_sheet_used = False
+        valid_table_names: set[str] = set()
 
-    add_columns_by_table: dict[str, list[AddColumnStep]] = {}
-    for pipe in normalized.ir.etl.pipelines:
-        add_steps = [s for s in pipe.steps if isinstance(s, AddColumnStep)]
-        if add_steps:
-            add_columns_by_table.setdefault(pipe.name, []).extend(add_steps)
+        add_columns_by_table: dict[str, list[AddColumnStep]] = {}
+        for pipe in normalized.ir.etl.pipelines:
+            add_steps = [s for s in pipe.steps if isinstance(s, AddColumnStep)]
+            if add_steps:
+                add_columns_by_table.setdefault(pipe.name, []).extend(add_steps)
 
-    for table_name, df in normalized.data_tables.items():
-        if not first_sheet_used and default_ws is not None:
-            ws = default_ws
-            ws.title = table_name
-            first_sheet_used = True
-        else:
-            ws = wb.create_sheet(title=table_name)
-        ws.append(list(df.columns))
-        for row in df.iter_rows():
-            ws.append(list(row))
-
-        has_rows = df.height >= 1
-        valid_name = bool(EXCEL_TABLE_NAME_RE.match(table_name))
-        if has_rows and not valid_name:
-            note(
-                "EXCEL_TABLE_NAME_INVALID",
-                f"Table '{table_name}' is not a valid Excel table name; no ListObject is "
-                "defined and live formulas are disabled for this sheet",
-                source=table_name,
-            )
-        if has_rows and valid_name:
-            total_cols = len(df.columns)
-            written_names = set(df.columns)
-            for step in add_columns_by_table.get(table_name, []):
-                if step.name in written_names:
-                    note(
-                        "EXCEL_FORMULA_COLUMN_SKIPPED",
-                        f"Calculated column '{step.name}' duplicates an existing column on "
-                        f"table '{table_name}'; skipped",
-                        source=table_name,
-                    )
-                    continue
-                try:
-                    column_formula = emit_excel_row_formula(step.expr, table_name=table_name)
-                except RosettabularError as exc:
-                    note(
-                        "EXCEL_FORMULA_COLUMN_SKIPPED",
-                        f"Calculated column '{step.name}' on table '{table_name}' is outside "
-                        f"the formula safe subset and was not written: {exc.diagnostic.message}",
-                        source=table_name,
-                    )
-                    continue
-                total_cols += 1
-                written_names.add(step.name)
-                ws.cell(row=1, column=total_cols, value=step.name)
-                for r in range(2, df.height + 2):
-                    ws.cell(row=r, column=total_cols, value=column_formula)
-            ref = f"A1:{get_column_letter(total_cols)}{df.height + 1}"
-            excel_table = Table(displayName=table_name, ref=ref)
-            excel_table.tableStyleInfo = TableStyleInfo(
-                name="TableStyleMedium9",
-                showFirstColumn=False,
-                showLastColumn=False,
-                showRowStripes=True,
-                showColumnStripes=False,
-            )
-            ws.add_table(excel_table)
-            valid_table_names.add(table_name)
-        elif add_columns_by_table.get(table_name):
-            note(
-                "EXCEL_FORMULA_COLUMN_SKIPPED",
-                f"Calculated columns on table '{table_name}' were not written (the sheet has "
-                "no data rows or no valid Excel table name)",
-                source=table_name,
-            )
-
-    # Summary sheet: live formulas where possible, static values otherwise.
-    pending: list[tuple[str, str, str | None, str]] = []
-    for tbl in normalized.ir.semantic.tables:
-        if not tbl.measures:
-            continue
-        column_types: dict[str, DataType] = {c.name: c.data_type for c in tbl.columns}
-        for measure in tbl.measures:
-            measure_formula: str | None = None
-            reason = ""
-            if tbl.name not in valid_table_names:
-                reason = f"table '{tbl.name}' has no Excel ListObject"
+        for table_name, df in normalized.data_tables.items():
+            if not first_sheet_used and default_ws is not None:
+                ws = default_ws
+                ws.title = table_name
+                first_sheet_used = True
             else:
-                try:
-                    measure_formula = emit_excel_aggregate_formula(
-                        measure.expr,
-                        table_name=tbl.name,
-                        column_types=column_types,
-                        valid_tables=valid_table_names,
+                ws = wb.create_sheet(title=table_name)
+            col_names = list(df.columns)
+            for c_idx, col_name in enumerate(col_names, start=1):
+                _write_literal_cell(
+                    ws,
+                    1,
+                    c_idx,
+                    col_name,
+                    sheet_name=table_name,
+                    col_name=col_name,
+                    tz_warned=tz_warned,
+                    notes=notes,
+                )
+            for r_idx, row in enumerate(df.iter_rows(), start=2):
+                for c_idx, (col_name, val) in enumerate(zip(col_names, row, strict=True), start=1):
+                    _write_literal_cell(
+                        ws,
+                        r_idx,
+                        c_idx,
+                        val,
+                        sheet_name=table_name,
+                        col_name=col_name,
+                        tz_warned=tz_warned,
+                        notes=notes,
                     )
-                except RosettabularError as exc:
-                    reason = exc.diagnostic.message
-            pending.append((tbl.name, measure.name, measure_formula, reason))
 
-    summary_entries: list[tuple[str, str, object]] = []
-    if pending:
-        static_map: dict[tuple[str, str], object] = {}
-        if any(f is None for _, _, f, _ in pending) and normalized.data_tables:
-            for tname, mname, val in _compute_summary_rows(normalized):
-                static_map[(tname, mname)] = val
-        for tname, mname, measure_formula, reason in pending:
-            if measure_formula is not None:
-                summary_entries.append((tname, mname, measure_formula))
-                continue
-            note(
-                "EXCEL_MEASURE_STATIC_FALLBACK",
-                f"Measure '{mname}' on table '{tname}' is written as a static value ({reason})",
-                source="Summary",
-            )
-            if (tname, mname) in static_map:
-                summary_entries.append((tname, mname, static_map[(tname, mname)]))
-            else:
+            has_rows = df.height >= 1
+            valid_name = bool(EXCEL_TABLE_NAME_RE.match(table_name))
+            if has_rows and not valid_name:
                 note(
-                    "EXCEL_MEASURE_SKIPPED",
-                    f"Measure '{mname}' on table '{tname}' has no computable static value; "
-                    "Summary row skipped",
-                    source="Summary",
+                    "EXCEL_TABLE_NAME_INVALID",
+                    f"Table '{table_name}' is not a valid Excel table name; no ListObject is "
+                    "defined and live formulas are disabled for this sheet",
+                    source=table_name,
+                )
+            if has_rows and valid_name:
+                total_cols = len(df.columns)
+                written_names = set(df.columns)
+                raw_steps = add_columns_by_table.get(table_name, [])
+                last_idx_by_name = {step.name: idx for idx, step in enumerate(raw_steps)}
+                deduped_steps = [
+                    step for idx, step in enumerate(raw_steps) if last_idx_by_name[step.name] == idx
+                ]
+                for step in deduped_steps:
+                    if step.name in written_names:
+                        note(
+                            "EXCEL_FORMULA_COLUMN_SKIPPED",
+                            f"Calculated column '{step.name}' duplicates an existing column on "
+                            f"table '{table_name}'; skipped",
+                            source=table_name,
+                        )
+                        continue
+                    missing_refs = sorted(
+                        ref
+                        for ref in _collect_etl_column_refs(step.expr)
+                        if ref not in written_names
+                    )
+                    if missing_refs:
+                        note(
+                            "EXCEL_FORMULA_COLUMN_SKIPPED",
+                            f"Calculated column '{step.name}' on table '{table_name}' references "
+                            f"column(s) not present on the sheet ({', '.join(missing_refs)}); skipped",
+                            source=table_name,
+                        )
+                        continue
+                    try:
+                        column_formula = emit_excel_row_formula(step.expr, table_name=table_name)
+                    except RosettabularError as exc:
+                        note(
+                            "EXCEL_FORMULA_COLUMN_SKIPPED",
+                            f"Calculated column '{step.name}' on table '{table_name}' is outside "
+                            f"the formula safe subset and was not written: {exc.diagnostic.message}",
+                            source=table_name,
+                        )
+                        continue
+                    total_cols += 1
+                    written_names.add(step.name)
+                    _write_literal_cell(
+                        ws,
+                        1,
+                        total_cols,
+                        step.name,
+                        sheet_name=table_name,
+                        col_name=step.name,
+                        tz_warned=tz_warned,
+                        notes=notes,
+                    )
+                    for r in range(2, df.height + 2):
+                        ws.cell(row=r, column=total_cols, value=column_formula)
+                ref = f"A1:{get_column_letter(total_cols)}{df.height + 1}"
+                excel_table = Table(displayName=table_name, ref=ref)
+                excel_table.tableStyleInfo = TableStyleInfo(
+                    name="TableStyleMedium9",
+                    showFirstColumn=False,
+                    showLastColumn=False,
+                    showRowStripes=True,
+                    showColumnStripes=False,
+                )
+                ws.add_table(excel_table)
+                valid_table_names.add(table_name)
+            elif add_columns_by_table.get(table_name):
+                note(
+                    "EXCEL_FORMULA_COLUMN_SKIPPED",
+                    f"Calculated columns on table '{table_name}' were not written (the sheet has "
+                    "no data rows or no valid Excel table name)",
+                    source=table_name,
                 )
 
-    if summary_entries:
+        # Summary sheet: live formulas where possible, static values otherwise.
+        pending: list[tuple[str, str, str | None, str]] = []
+        for tbl in normalized.ir.semantic.tables:
+            if not tbl.measures:
+                continue
+            column_types: dict[str, DataType] = {c.name: c.data_type for c in tbl.columns}
+            for measure in tbl.measures:
+                measure_formula: str | None = None
+                reason = ""
+                if tbl.name not in valid_table_names:
+                    reason = f"table '{tbl.name}' has no Excel ListObject"
+                else:
+                    try:
+                        measure_formula = emit_excel_aggregate_formula(
+                            measure.expr,
+                            table_name=tbl.name,
+                            column_types=column_types,
+                            valid_tables=valid_table_names,
+                        )
+                    except RosettabularError as exc:
+                        reason = exc.diagnostic.message
+                pending.append((tbl.name, measure.name, measure_formula, reason))
+
+        summary_entries: list[tuple[str, str, object, bool]] = []
+        if pending:
+            static_map: dict[tuple[str, str], object] = {}
+            if any(f is None for _, _, f, _ in pending) and normalized.data_tables:
+                for tname, mname, val in _compute_summary_rows(normalized):
+                    static_map[(tname, mname)] = val
+            for tname, mname, measure_formula, reason in pending:
+                if measure_formula is not None:
+                    summary_entries.append((tname, mname, measure_formula, True))
+                    continue
+                note(
+                    "EXCEL_MEASURE_STATIC_FALLBACK",
+                    f"Measure '{mname}' on table '{tname}' is written as a static value ({reason})",
+                    source="Summary",
+                )
+                if (tname, mname) in static_map:
+                    summary_entries.append((tname, mname, static_map[(tname, mname)], False))
+                else:
+                    note(
+                        "EXCEL_MEASURE_SKIPPED",
+                        f"Measure '{mname}' on table '{tname}' has no computable static value; "
+                        "Summary row skipped",
+                        source="Summary",
+                    )
+
+        if summary_entries:
+            if not first_sheet_used and default_ws is not None:
+                sum_ws = default_ws
+                sum_ws.title = "Summary"
+                first_sheet_used = True
+            else:
+                sum_ws = wb.create_sheet(title="Summary")
+            for c_idx, hdr in enumerate(("table", "measure", "value"), start=1):
+                sum_ws.cell(row=1, column=c_idx, value=hdr)
+            for r_idx, (tname, mname, value, is_formula) in enumerate(summary_entries, start=2):
+                _write_literal_cell(
+                    sum_ws,
+                    r_idx,
+                    1,
+                    tname,
+                    sheet_name="Summary",
+                    col_name="table",
+                    tz_warned=tz_warned,
+                    notes=notes,
+                )
+                _write_literal_cell(
+                    sum_ws,
+                    r_idx,
+                    2,
+                    mname,
+                    sheet_name="Summary",
+                    col_name="measure",
+                    tz_warned=tz_warned,
+                    notes=notes,
+                )
+                if is_formula and isinstance(value, str):
+                    sum_ws.cell(row=r_idx, column=3, value=value)
+                else:
+                    _write_literal_cell(
+                        sum_ws,
+                        r_idx,
+                        3,
+                        value,
+                        sheet_name="Summary",
+                        col_name="value",
+                        tz_warned=tz_warned,
+                        notes=notes,
+                    )
+
         if not first_sheet_used and default_ws is not None:
-            sum_ws = default_ws
-            sum_ws.title = "Summary"
-            first_sheet_used = True
-        else:
-            sum_ws = wb.create_sheet(title="Summary")
-        sum_ws.append(["table", "measure", "value"])
-        for tname, mname, value in summary_entries:
-            sum_ws.append([tname, mname, value])
+            default_ws.title = "Data"
 
-    if not first_sheet_used and default_ws is not None:
-        default_ws.title = "Data"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{out.stem}_",
+            suffix=".xlsx.tmp",
+            dir=out.parent,
+        )
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        wb.save(tmp_path)
+    except BaseException:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
+    finally:
+        wb.close()
 
-    wb.save(out)
-    wb.close()
-
-    if normalized.ir.etl.pipelines:
-        embed_m_into_xlsx(out, emit_m(normalized.ir.etl))
+    try:
+        if normalized.ir.etl.pipelines:
+            embed_m_into_xlsx(tmp_path, emit_m(normalized.ir.etl))
+        os.replace(tmp_path, out)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
     if diagnostics is not None:
         diagnostics.extend(notes)
