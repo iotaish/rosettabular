@@ -22,8 +22,9 @@ Scope of this writer (v1):
 from __future__ import annotations
 
 import datetime as dt
+import os
+import tempfile
 import warnings
-from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -61,11 +62,13 @@ def _cell_value(value: object) -> object:
     """Convert a Polars cell value into a value pbix-mcp can encode."""
     if value is None:
         return None
-    if isinstance(value, dt.date) and not isinstance(value, dt.datetime):
+    if isinstance(value, dt.datetime):
+        if value.tzinfo is not None:
+            return value.astimezone(dt.timezone.utc).replace(tzinfo=None)
+        return value
+    if isinstance(value, dt.date):
         # The builder has no pure Date type; DateTime covers it.
         return dt.datetime(value.year, value.month, value.day)
-    if isinstance(value, Decimal):
-        return float(value)
     return value
 
 
@@ -90,13 +93,15 @@ def write_pbix_project(
     with a ``PBIX_WRITE_FAILED`` diagnostic; no partial file is left behind.
     """
     out = Path(pbix_path)
-    out.parent.mkdir(parents=True, exist_ok=True)
+    # Check optional dependency before creating output directories.
+    builder_type = _load_builder_type()
     # Capture before normalization: ensure_bundle_layers synthesizes source-only
     # pipelines from data tables, which must not trigger the M warning by itself.
     source_has_etl = bool(bundle.ir.etl.pipelines)
     normalized = ensure_bundle_layers(bundle, data_dir_prefix="data")
-    builder_type = _load_builder_type()
 
+    tmp_path: Path | None = None
+    tz_warned: set[tuple[str, str]] = set()
     try:
         builder = builder_type(normalized.ir.name)
         for tbl in normalized.ir.semantic.tables:
@@ -106,10 +111,28 @@ def write_pbix_project(
             df = normalized.data_tables.get(tbl.name)
             rows = None
             if df is not None:
-                rows = [
-                    {name: _cell_value(value) for name, value in zip(df.columns, row, strict=True)}
-                    for row in df.iter_rows()
-                ]
+                rows = []
+                for row in df.iter_rows():
+                    row_dict: dict[str, object] = {}
+                    for name, value in zip(df.columns, row, strict=True):
+                        if (
+                            isinstance(value, dt.datetime)
+                            and value.tzinfo is not None
+                            and (tbl.name, name) not in tz_warned
+                        ):
+                            tz_warned.add((tbl.name, name))
+                            _note(
+                                make_diagnostic(
+                                    "PBIX_TIMEZONE_NORMALIZED",
+                                    f"Timezone-aware datetime values in '{tbl.name}.{name}' were "
+                                    "normalized to naive UTC for .pbix output",
+                                    severity="warning",
+                                    source=f"{tbl.name}.{name}",
+                                ),
+                                diagnostics,
+                            )
+                        row_dict[name] = _cell_value(value)
+                    rows.append(row_dict)
             builder.add_table(tbl.name, columns, rows=rows)
             for measure in tbl.measures:
                 builder.add_measure(
@@ -127,7 +150,13 @@ def write_pbix_project(
                     diagnostics,
                 )
         for rel in normalized.ir.semantic.relationships:
-            builder.add_relationship(rel.from_table, rel.from_column, rel.to_table, rel.to_column)
+            builder.add_relationship(
+                rel.from_table,
+                rel.from_column,
+                rel.to_table,
+                rel.to_column,
+                auto_orient=False,
+            )
         if source_has_etl:
             _note(
                 make_diagnostic(
@@ -139,11 +168,24 @@ def write_pbix_project(
                 ),
                 diagnostics,
             )
-        builder.save(str(out))
+        out.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{out.stem}_",
+            suffix=".pbix.tmp",
+            dir=out.parent,
+        )
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        builder.save(str(tmp_path))
+        os.replace(tmp_path, out)
+        tmp_path = None
     except RosettabularError:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
         raise
     except Exception as exc:
-        out.unlink(missing_ok=True)
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
         raise RosettabularError(
             make_diagnostic(
                 "PBIX_WRITE_FAILED",

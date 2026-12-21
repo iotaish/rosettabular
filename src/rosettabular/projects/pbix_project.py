@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -24,7 +25,7 @@ from rosettabular.ir import (
     make_diagnostic,
 )
 from rosettabular.parsers import parse_dax, parse_m
-from rosettabular.projects.bundle import ProjectBundle
+from rosettabular.projects.bundle import ProjectBundle, ir_dtype_to_polars
 
 _SYSTEM_TABLE_PREFIXES = ("LocalDateTable_", "DateTableTemplate_")
 
@@ -78,7 +79,11 @@ def _frame_to_records(frame: object) -> list[dict[str, object]]:
     return []
 
 
-def _pandas_df_to_polars(frame: object) -> pl.DataFrame:
+def _pandas_df_to_polars(
+    frame: object,
+    *,
+    column_types: Mapping[str, DataType] | None = None,
+) -> pl.DataFrame:
     columns_attr = getattr(frame, "columns", None)
     if columns_attr is None:
         raise ParseError(
@@ -89,13 +94,31 @@ def _pandas_df_to_polars(frame: object) -> pl.DataFrame:
                 column=1,
             )
         )
-    data: dict[str, list[object]] = {}
-    for col in list(columns_attr):
+    col_names = list(columns_attr)
+    if not col_names and column_types:
+        return pl.DataFrame(
+            [
+                pl.Series(name=cname, values=[], dtype=ir_dtype_to_polars(dtype))
+                for cname, dtype in column_types.items()
+            ]
+        )
+    series_list: list[pl.Series] = []
+    for col in col_names:
         col_name = str(col)
         series = frame[col]  # type: ignore[index]
-        raw_values = series.tolist()
-        data[col_name] = [_normalize_scalar(v) for v in raw_values]
-    return pl.DataFrame(data)
+        raw_values = [_normalize_scalar(v) for v in series.tolist()]
+        target_ir_type = column_types.get(col_name) if column_types else None
+        if target_ir_type is not None and (not raw_values or all(v is None for v in raw_values)):
+            series_list.append(
+                pl.Series(
+                    name=col_name,
+                    values=raw_values,
+                    dtype=ir_dtype_to_polars(target_ir_type),
+                )
+            )
+        else:
+            series_list.append(pl.Series(name=col_name, values=raw_values))
+    return pl.DataFrame(series_list)
 
 
 def extract_from_pbixray_model(
@@ -155,7 +178,7 @@ def extract_from_pbixray_model(
     pk_by_table: dict[str, str] = {}
     for rec in rel_records:
         is_active = rec.get("IsActive", True)
-        if is_active is False:
+        if is_active is not None and not bool(is_active):
             continue
         from_table = str(rec.get("FromTableName") or "")
         from_column = str(rec.get("FromColumnName") or "")
@@ -199,7 +222,9 @@ def extract_from_pbixray_model(
     tables: list[TableIR] = []
     for tname in user_tables:
         base_cols = tuple(base_cols_by_table.get(tname, []))
-        known_cols = frozenset(c.name for c in base_cols)
+        known_cols = frozenset(c.name for c in base_cols) | calc_col_names_by_table.get(
+            tname, set()
+        )
         raw_measures = raw_measures_by_table.get(tname, [])
         known_measures = frozenset(name for name, _ in raw_measures)
         dims = tuple(
@@ -257,7 +282,15 @@ def extract_from_pbixray_model(
     if callable(get_table):
         for tname in user_tables:
             raw_df = get_table(tname)
-            data_tables[tname] = _pandas_df_to_polars(raw_df)
+            col_types: dict[str, DataType] = {
+                c.name: c.data_type for c in base_cols_by_table.get(tname, [])
+            }
+            df = _pandas_df_to_polars(raw_df, column_types=col_types)
+            calc_cols = calc_col_names_by_table.get(tname, set())
+            drop_cols = [c for c in df.columns if c in calc_cols]
+            if drop_cols:
+                df = df.drop(drop_cols)
+            data_tables[tname] = df
 
     return ProjectBundle(
         ir=ProjectIR(
@@ -285,7 +318,18 @@ def read_pbix(pbix_path: Path | str) -> ProjectBundle:
 
     from pbixray import PBIXRay  # pyright: ignore[reportMissingTypeStubs]
 
-    model: Any = PBIXRay(str(path))
+    try:
+        model: Any = PBIXRay(str(path))
+    except Exception as exc:
+        raise ParseError(
+            make_diagnostic(
+                "PBIX_READ_ERROR",
+                f"Failed to read PBIX file '{path}': {exc}",
+                source=str(path),
+                line=1,
+                column=1,
+            )
+        ) from exc
     try:
         return extract_from_pbixray_model(
             model,
