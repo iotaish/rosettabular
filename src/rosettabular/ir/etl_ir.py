@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
@@ -29,6 +30,11 @@ EtlFuncName = Literal["upper", "lower", "trim", "concat", "year", "month", "day"
 LiteralValue = StrictBool | int | float | str | None
 
 
+def _ensure_finite_literal(value: LiteralValue, context: str) -> None:
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(f"{context} must be a finite number, got {value!r}")
+
+
 class ColumnRefExpr(BaseModel):
     """Reference to a column in the current ETL row."""
 
@@ -45,6 +51,11 @@ class LiteralExpr(BaseModel):
 
     kind: Literal["literal"] = "literal"
     value: LiteralValue
+
+    @model_validator(mode="after")
+    def _validate_value(self) -> LiteralExpr:
+        _ensure_finite_literal(self.value, "LiteralExpr.value")
+        return self
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, LiteralExpr):
@@ -119,6 +130,12 @@ class FuncCallExpr(BaseModel):
     kind: Literal["func_call"] = "func_call"
     func: EtlFuncName
     args: tuple[EtlExpr, ...]
+
+    @model_validator(mode="after")
+    def _validate_args(self) -> FuncCallExpr:
+        if self.func == "concat" and not self.args:
+            raise ValueError("FuncCallExpr with func='concat' requires at least one argument")
+        return self
 
 
 EtlExpr = Annotated[
@@ -195,12 +212,18 @@ class LiteralTableStep(BaseModel):
 
     @model_validator(mode="after")
     def _rows_match_columns(self) -> LiteralTableStep:
+        if len(set(self.columns)) != len(self.columns):
+            raise ValueError("LiteralTableStep.columns must not contain duplicate column names")
+        if not self.columns and self.rows:
+            raise ValueError("LiteralTableStep.columns cannot be empty when rows are provided")
         for row in self.rows:
             if len(row) != len(self.columns):
                 raise ValueError(
                     f"LiteralTableStep row width {len(row)} does not match "
                     f"column count {len(self.columns)}"
                 )
+            for cell in row:
+                _ensure_finite_literal(cell, "LiteralTableStep cell")
         return self
 
     def __eq__(self, other: object) -> bool:
@@ -251,6 +274,15 @@ class CastColumnsStep(BaseModel):
 
     op: Literal["cast"] = "cast"
     casts: tuple[ColumnCast, ...]
+
+    @model_validator(mode="after")
+    def _validate_casts(self) -> CastColumnsStep:
+        seen: set[str] = set()
+        for cast in self.casts:
+            if cast.column in seen:
+                raise ValueError(f"Duplicate target column '{cast.column}' in CastColumnsStep")
+            seen.add(cast.column)
+        return self
 
 
 class AddColumnStep(BaseModel):
@@ -316,6 +348,15 @@ class RenameColumnsStep(BaseModel):
     op: Literal["rename"] = "rename"
     mapping: tuple[ColumnRename, ...]
 
+    @model_validator(mode="after")
+    def _validate_mapping(self) -> RenameColumnsStep:
+        seen: set[str] = set()
+        for item in self.mapping:
+            if item.old_name in seen:
+                raise ValueError(f"Duplicate source column '{item.old_name}' in RenameColumnsStep")
+            seen.add(item.old_name)
+        return self
+
 
 class DropColumnsStep(BaseModel):
     """Drop one or more columns."""
@@ -334,6 +375,12 @@ class DistinctStep(BaseModel):
     op: Literal["distinct"] = "distinct"
     columns: tuple[str, ...] | None = None
 
+    @model_validator(mode="after")
+    def _validate_columns(self) -> DistinctStep:
+        if self.columns is not None and not self.columns:
+            raise ValueError("DistinctStep.columns cannot be empty (use None for all columns)")
+        return self
+
 
 class FillNullStep(BaseModel):
     """Replace null values in target columns with a constant literal."""
@@ -343,6 +390,15 @@ class FillNullStep(BaseModel):
     op: Literal["fill_null"] = "fill_null"
     columns: tuple[str, ...]
     value: LiteralValue
+
+    @model_validator(mode="after")
+    def _validate_fill_null(self) -> FillNullStep:
+        if not self.columns:
+            raise ValueError("FillNullStep.columns must not be empty")
+        if self.value is None:
+            raise ValueError("FillNullStep.value must not be None")
+        _ensure_finite_literal(self.value, "FillNullStep.value")
+        return self
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, FillNullStep):
@@ -368,6 +424,12 @@ class ReplaceTextStep(BaseModel):
     old: str
     new: str
 
+    @model_validator(mode="after")
+    def _validate_columns(self) -> ReplaceTextStep:
+        if not self.columns:
+            raise ValueError("ReplaceTextStep.columns must not be empty")
+        return self
+
 
 class ConcatStep(BaseModel):
     """Vertically concatenate multiple named ETL pipelines."""
@@ -376,6 +438,12 @@ class ConcatStep(BaseModel):
 
     op: Literal["concat"] = "concat"
     pipelines: tuple[str, ...]
+
+    @model_validator(mode="after")
+    def _validate_pipelines(self) -> ConcatStep:
+        if not self.pipelines:
+            raise ValueError("ConcatStep.pipelines must not be empty")
+        return self
 
 
 EtlStep = Annotated[
@@ -413,3 +481,12 @@ class EtlIR(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     pipelines: tuple[EtlPipeline, ...] = ()
+
+    @model_validator(mode="after")
+    def _validate_unique_pipeline_names(self) -> EtlIR:
+        seen: set[str] = set()
+        for pipeline in self.pipelines:
+            if pipeline.name in seen:
+                raise ValueError(f"Duplicate pipeline name '{pipeline.name}' in EtlIR")
+            seen.add(pipeline.name)
+        return self
