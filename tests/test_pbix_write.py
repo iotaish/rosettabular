@@ -20,18 +20,33 @@ import polars as pl
 import pytest
 
 from rosettabular.ir import (
+    AddColumnStep,
     AggExpr,
+    BinaryExpr,
+    CastColumnsStep,
+    ColumnCast,
     ColumnExpr,
     ColumnIR,
+    ColumnRefExpr,
     Diagnostic,
     DimensionIR,
+    DivideExpr,
     EtlIR,
     EtlPipeline,
+    FilterRowsStep,
+    LiteralExpr,
     MeasureIR,
     ProjectIR,
     RelationshipIR,
+    SemanticBinaryExpr,
+    SemanticFuncExpr,
+    SemanticIfExpr,
     SemanticIR,
+    SemanticIsNullExpr,
+    SemanticLiteralExpr,
     SourceStep,
+    SwitchCase,
+    SwitchExpr,
     TableIR,
 )
 from rosettabular.projects import ProjectBundle, audit_project, read_pbix, write_pbix_project
@@ -129,21 +144,33 @@ def _sample_bundle() -> ProjectBundle:
 
 
 def test_write_pbix_project_metadata_roundtrip(tmp_path: Path) -> None:
-    """Schema, measures, and relationships must read back via pbixray."""
+    """Schema, calculated columns, measures, M partitions, and relationships must read back via pbixray."""
     bundle = _sample_bundle()
     out = tmp_path / "out.pbix"
     diagnostics: list[Diagnostic] = []
     written = write_pbix_project(bundle, out, diagnostics=diagnostics)
     assert written == out
     assert out.exists()
+    assert diagnostics == []
 
     model = pbixray.PBIXRay(str(out))
     try:
         schema = model.schema
         pairs = set(zip(schema["TableName"], schema["ColumnName"], strict=True))
         assert ("products", "product_id") in pairs
+        assert ("products", "price_label") in pairs
         assert ("products", "updated_at") in pairs
         assert ("sales", "amount") in pairs
+
+        calc_cols = model.dax_columns
+        calc_map = {
+            (r["TableName"], r["ColumnName"]): r["Expression"] for _, r in calc_cols.iterrows()
+        }
+        assert calc_map[("products", "price_label")] == "products[product_name]"
+
+        pq = model.power_query
+        pq_map = dict(zip(pq["TableName"], pq["Expression"], strict=True))
+        assert 'Parquet.Document(File.Contents("data/sales.parquet"))' in pq_map["sales"]
 
         measures = model.dax_measures
         measure_map = dict(zip(measures["Name"], measures["Expression"], strict=True))
@@ -164,7 +191,7 @@ def test_write_pbix_project_metadata_roundtrip(tmp_path: Path) -> None:
 
 
 def test_write_pbix_project_data_roundtrip(tmp_path: Path) -> None:
-    """Data rows (including nulls and all seven types) must roundtrip via ModelReader."""
+    """Data rows (including nulls, all seven types, and calc columns) must roundtrip via ModelReader."""
     model_reader_mod = pytest.importorskip("pbix_mcp.formats.model_reader")
     ModelReader = model_reader_mod.ModelReader
 
@@ -173,7 +200,21 @@ def test_write_pbix_project_data_roundtrip(tmp_path: Path) -> None:
     write_pbix_project(bundle, out, diagnostics=[])
 
     reader = ModelReader(str(out))
-    products = reader.get_table("products")
+    dax_cols = {(c["TableName"], c["ColumnName"]): c["DataType"] for c in reader.dax_columns}
+    assert dax_cols[("products", "price_label")] == "String"
+
+    base_products = reader.get_table("products", include_calculated=False)
+    assert base_products["columns"] == [
+        "product_id",
+        "product_name",
+        "price",
+        "cost",
+        "in_stock",
+        "released",
+        "updated_at",
+    ]
+
+    products = reader.get_table("products", include_calculated=True)
     assert products["columns"] == [
         "product_id",
         "product_name",
@@ -182,6 +223,7 @@ def test_write_pbix_project_data_roundtrip(tmp_path: Path) -> None:
         "in_stock",
         "released",
         "updated_at",
+        "price_label",
     ]
     rows = products["rows"]
     assert len(rows) == 2
@@ -191,6 +233,7 @@ def test_write_pbix_project_data_roundtrip(tmp_path: Path) -> None:
     assert first["price"] == 12.5
     assert float(first["cost"]) == pytest.approx(3.25)
     assert first["in_stock"] is True
+    assert first["price_label"] == "Atlas"
     # date columns come back as datetime-like values
     assert dt.datetime(2024, 1, 1).date() == _as_date(first["released"])
     assert _as_datetime(first["updated_at"]) == dt.datetime(2024, 1, 1, 12, 30)
@@ -202,6 +245,7 @@ def test_write_pbix_project_data_roundtrip(tmp_path: Path) -> None:
     assert second["price"] is None
     assert second["in_stock"] is None
     assert second["released"] is None
+    assert second["price_label"] is None
 
     sales = reader.get_table("sales")
     assert [dict(zip(sales["columns"], r, strict=True))["amount"] for r in sales["rows"]] == [
@@ -237,16 +281,13 @@ def _as_datetime(value: object) -> dt.datetime:
     return dt.datetime(like.year, like.month, like.day, like.hour, like.minute, like.second)
 
 
-def test_write_pbix_project_collects_warning_diagnostics(tmp_path: Path) -> None:
-    """Dimensions and ETL M pipelines must surface warnings, not silent drops."""
+def test_write_pbix_project_embeds_dimensions_and_m_without_warnings(tmp_path: Path) -> None:
+    """Valid same-table dimensions and matching ETL M pipelines must embed with no warnings."""
     bundle = _sample_bundle()
     out = tmp_path / "out.pbix"
     diagnostics: list[Diagnostic] = []
     write_pbix_project(bundle, out, diagnostics=diagnostics)
-    codes = {d.code for d in diagnostics}
-    assert "PBIX_DIMENSIONS_NOT_EMBEDDED" in codes
-    assert "PBIX_M_NOT_EMBEDDED" in codes
-    assert all(d.severity == "warning" for d in diagnostics)
+    assert diagnostics == []
     assert out.exists()
 
 
@@ -372,7 +413,7 @@ def test_pbix_write_auto_orient_false_and_atomic_error_preservation(
 
 
 def test_write_pbix_project_read_pbix_roundtrip(tmp_path: Path) -> None:
-    """Generated .pbix must read back cleanly via read_pbix (including 3-arg TransformColumnTypes)."""
+    """Generated .pbix must roundtrip calc columns, ETL M, measures, and relationships via read_pbix."""
     bundle = _sample_bundle()
     out = tmp_path / "roundtrip.pbix"
     write_pbix_project(bundle, out, diagnostics=[])
@@ -380,6 +421,15 @@ def test_write_pbix_project_read_pbix_roundtrip(tmp_path: Path) -> None:
     loaded = read_pbix(out)
     assert [t.name for t in loaded.ir.semantic.tables] == ["products", "sales"]
     assert {p.name for p in loaded.ir.etl.pipelines} == {"products", "sales"}
+
+    products_tbl = next(t for t in loaded.ir.semantic.tables if t.name == "products")
+    assert [d.name for d in products_tbl.dimensions] == ["price_label"]
+    assert "price_label" not in loaded.data_tables["products"].columns
+
+    sales_pipe = next(p for p in loaded.ir.etl.pipelines if p.name == "sales")
+    assert isinstance(sales_pipe.steps[0], SourceStep)
+    assert sales_pipe.steps[0].format == "parquet"
+    assert sales_pipe.steps[0].path == "data/sales.parquet"
 
     sales_tbl = next(t for t in loaded.ir.semantic.tables if t.name == "sales")
     assert {m.name for m in sales_tbl.measures} == {"Total Amount", "Order Count"}
@@ -397,7 +447,7 @@ def test_write_pbix_project_read_pbix_roundtrip(tmp_path: Path) -> None:
 
 
 def test_write_pbix_project_audit_full_coverage(tmp_path: Path) -> None:
-    """Generated .pbix must pass audit_project with 100% ETL, measure, and relationship coverage."""
+    """Generated .pbix must pass audit_project with 100% coverage across all four categories."""
     bundle = _sample_bundle()
     out = tmp_path / "audit.pbix"
     write_pbix_project(bundle, out, diagnostics=[])
@@ -407,5 +457,337 @@ def test_write_pbix_project_audit_full_coverage(tmp_path: Path) -> None:
     assert report.summary.unsupported == 0, report
     assert report.summary.coverage_ratio == 1.0
     assert report.by_category["etl"].coverage_ratio == 1.0
+    assert report.by_category["dimension"].coverage_ratio == 1.0
     assert report.by_category["measure"].coverage_ratio == 1.0
     assert report.by_category["relationship"].coverage_ratio == 1.0
+
+
+def test_write_pbix_project_rich_calculated_columns_and_chaining(tmp_path: Path) -> None:
+    """Rich row expressions, chained calc columns, all-null, and empty-table dims must roundtrip."""
+    model_reader_mod = pytest.importorskip("pbix_mcp.formats.model_reader")
+    ModelReader = model_reader_mod.ModelReader
+
+    items_df = pl.DataFrame(
+        {
+            "id": pl.Series([1, 2, 3], dtype=pl.Int64),
+            "name": pl.Series(["  alpha ", "Beta", None], dtype=pl.String),
+            "qty": pl.Series([2, 5, 0], dtype=pl.Int64),
+            "price": pl.Series([10.0, 20.0, 5.0], dtype=pl.Float64),
+            "sold_on": pl.Series([dt.date(2024, 3, 15), dt.date(2025, 7, 1), None], dtype=pl.Date),
+        }
+    )
+    empty_df = pl.DataFrame(
+        {
+            "id": pl.Series([], dtype=pl.Int64),
+            "val": pl.Series([], dtype=pl.Float64),
+        }
+    )
+    semantic = SemanticIR(
+        tables=(
+            TableIR(
+                name="items",
+                source_path="data/items.parquet",
+                columns=(
+                    ColumnIR(name="id", data_type="int64"),
+                    ColumnIR(name="name", data_type="string"),
+                    ColumnIR(name="qty", data_type="int64"),
+                    ColumnIR(name="price", data_type="float64"),
+                    ColumnIR(name="sold_on", data_type="date"),
+                ),
+                dimensions=(
+                    DimensionIR(
+                        name="gross",
+                        expr=SemanticBinaryExpr(
+                            op="mul",
+                            left=ColumnExpr(column="qty"),
+                            right=ColumnExpr(column="price"),
+                        ),
+                    ),
+                    DimensionIR(
+                        name="gross_with_tax",
+                        expr=SemanticBinaryExpr(
+                            op="mul",
+                            left=ColumnExpr(column="gross"),
+                            right=SemanticLiteralExpr(value=1.1),
+                        ),
+                    ),
+                    DimensionIR(
+                        name="tier",
+                        expr=SwitchExpr(
+                            cases=(
+                                SwitchCase(
+                                    condition=SemanticBinaryExpr(
+                                        op="ge",
+                                        left=ColumnExpr(column="gross"),
+                                        right=SemanticLiteralExpr(value=100.0),
+                                    ),
+                                    result=SemanticLiteralExpr(value="High"),
+                                ),
+                                SwitchCase(
+                                    condition=SemanticBinaryExpr(
+                                        op="gt",
+                                        left=ColumnExpr(column="gross"),
+                                        right=SemanticLiteralExpr(value=0.0),
+                                    ),
+                                    result=SemanticLiteralExpr(value="Mid"),
+                                ),
+                            ),
+                            default=SemanticLiteralExpr(value="Zero"),
+                        ),
+                    ),
+                    DimensionIR(
+                        name="unit_check",
+                        expr=DivideExpr(
+                            numerator=ColumnExpr(column="gross"),
+                            denominator=ColumnExpr(column="qty"),
+                            alternate=SemanticLiteralExpr(value=0.0),
+                        ),
+                    ),
+                    DimensionIR(
+                        name="is_unnamed",
+                        expr=SemanticIsNullExpr(expr=ColumnExpr(column="name")),
+                    ),
+                    DimensionIR(
+                        name="clean_name",
+                        expr=SemanticIfExpr(
+                            condition=SemanticIsNullExpr(expr=ColumnExpr(column="name")),
+                            then_expr=SemanticLiteralExpr(value="UNKNOWN"),
+                            else_expr=SemanticFuncExpr(
+                                func="concat",
+                                args=(
+                                    SemanticFuncExpr(
+                                        func="upper",
+                                        args=(
+                                            SemanticFuncExpr(
+                                                func="trim", args=(ColumnExpr(column="name"),)
+                                            ),
+                                        ),
+                                    ),
+                                    SemanticLiteralExpr(value="!"),
+                                ),
+                            ),
+                        ),
+                    ),
+                    DimensionIR(
+                        name="sold_year",
+                        expr=SemanticFuncExpr(func="year", args=(ColumnExpr(column="sold_on"),)),
+                    ),
+                    DimensionIR(
+                        name="always_null",
+                        expr=SemanticLiteralExpr(value=None),
+                    ),
+                ),
+            ),
+            TableIR(
+                name="empty_tbl",
+                source_path="data/empty_tbl.parquet",
+                columns=(
+                    ColumnIR(name="id", data_type="int64"),
+                    ColumnIR(name="val", data_type="float64"),
+                ),
+                dimensions=(
+                    DimensionIR(
+                        name="doubled",
+                        expr=SemanticBinaryExpr(
+                            op="mul",
+                            left=ColumnExpr(column="val"),
+                            right=SemanticLiteralExpr(value=2.0),
+                        ),
+                    ),
+                ),
+            ),
+        )
+    )
+    bundle = ProjectBundle(
+        ir=ProjectIR(
+            name="rich_calcs",
+            etl=EtlIR(
+                pipelines=(
+                    EtlPipeline(
+                        name="empty_tbl",
+                        steps=(
+                            SourceStep(
+                                op="source", format="parquet", path="data/empty_tbl.parquet"
+                            ),
+                        ),
+                    ),
+                )
+            ),
+            semantic=semantic,
+        ),
+        data_tables={"items": items_df, "empty_tbl": empty_df},
+    )
+    out = tmp_path / "rich.pbix"
+    diags: list[Diagnostic] = []
+    write_pbix_project(bundle, out, diagnostics=diags)
+    assert diags == []
+
+    reader = ModelReader(str(out))
+    items = reader.get_table("items", include_calculated=True)
+    by_id = {
+        dict(zip(items["columns"], r, strict=True))["id"]: dict(
+            zip(items["columns"], r, strict=True)
+        )
+        for r in items["rows"]
+    }
+    assert by_id[1]["gross"] == pytest.approx(20.0)
+    assert by_id[1]["gross_with_tax"] == pytest.approx(22.0)
+    assert by_id[1]["tier"] == "Mid"
+    assert by_id[2]["tier"] == "High"
+    assert by_id[3]["tier"] == "Zero"
+    assert by_id[1]["unit_check"] == pytest.approx(10.0)
+    assert by_id[3]["unit_check"] == pytest.approx(0.0)
+    assert by_id[1]["is_unnamed"] is False
+    assert by_id[3]["is_unnamed"] is True
+    assert by_id[1]["clean_name"] == "ALPHA!"
+    assert by_id[2]["clean_name"] == "BETA!"
+    assert by_id[3]["clean_name"] == "UNKNOWN"
+    assert by_id[1]["sold_year"] == 2024
+    assert by_id[2]["sold_year"] == 2025
+    assert by_id[3]["sold_year"] is None
+    assert by_id[1]["always_null"] is None
+
+    loaded = read_pbix(out)
+    items_tbl = next(t for t in loaded.ir.semantic.tables if t.name == "items")
+    assert len(items_tbl.dimensions) == 8
+    empty_tbl = next(t for t in loaded.ir.semantic.tables if t.name == "empty_tbl")
+    assert [d.name for d in empty_tbl.dimensions] == ["doubled"]
+
+
+def test_write_pbix_project_multi_step_etl_m_and_auxiliary_pipeline(tmp_path: Path) -> None:
+    """Multi-step M partition updates and auxiliary shared Expression entries must roundtrip."""
+    sales_df = pl.DataFrame(
+        {
+            "order_id": pl.Series([1, 2], dtype=pl.Int64),
+            "amount": pl.Series([100.0, 200.0], dtype=pl.Float64),
+        }
+    )
+    etl = EtlIR(
+        pipelines=(
+            EtlPipeline(
+                name="sales",
+                steps=(
+                    SourceStep(op="source", format="parquet", path="data/sales.parquet"),
+                    FilterRowsStep(
+                        op="filter",
+                        predicate=BinaryExpr(
+                            op="gt",
+                            left=ColumnRefExpr(name="amount"),
+                            right=LiteralExpr(value=50.0),
+                        ),
+                    ),
+                    AddColumnStep(
+                        op="add_column",
+                        name="double_amt",
+                        expr=BinaryExpr(
+                            op="mul",
+                            left=ColumnRefExpr(name="amount"),
+                            right=LiteralExpr(value=2.0),
+                        ),
+                    ),
+                    CastColumnsStep(
+                        op="cast",
+                        casts=(ColumnCast(column="order_id", data_type="int64"),),
+                    ),
+                ),
+            ),
+            EtlPipeline(
+                name="staging_helper",
+                steps=(SourceStep(op="source", format="csv", path="data/staging.csv"),),
+            ),
+        )
+    )
+    bundle = ProjectBundle(
+        ir=ProjectIR(name="m_embed_test", etl=etl),
+        data_tables={"sales": sales_df},
+    )
+    out = tmp_path / "m_embed.pbix"
+    diags: list[Diagnostic] = []
+    write_pbix_project(bundle, out, diagnostics=diags)
+
+    assert [d.code for d in diags] == ["PBIX_AUXILIARY_M_EMBEDDED_AS_EXPRESSION"]
+
+    model = pbixray.PBIXRay(str(out))
+    try:
+        m_params = model.m_parameters
+        param_map = dict(zip(m_params["ParameterName"], m_params["Expression"], strict=True))
+        assert "staging_helper" in param_map
+        assert "Csv.Document" in param_map["staging_helper"]
+    finally:
+        close_fn = getattr(model, "close", None)
+        if callable(close_fn):
+            close_fn()
+
+    loaded = read_pbix(out)
+    sales_pipe = next(p for p in loaded.ir.etl.pipelines if p.name == "sales")
+    assert len(sales_pipe.steps) == 4
+    assert isinstance(sales_pipe.steps[1], FilterRowsStep)
+    assert isinstance(sales_pipe.steps[2], AddColumnStep)
+    assert isinstance(sales_pipe.steps[3], CastColumnsStep)
+
+
+def test_write_pbix_project_unsupported_dimension_warns_without_dropping_valid_ones(
+    tmp_path: Path,
+) -> None:
+    """Unsupported, cross-table, and cyclic dimensions warn while valid siblings still embed."""
+    sales_df = pl.DataFrame(
+        {
+            "order_id": pl.Series([1, 2], dtype=pl.Int64),
+            "amount": pl.Series([10.0, 20.0], dtype=pl.Float64),
+        }
+    )
+    semantic = SemanticIR(
+        tables=(
+            TableIR(
+                name="sales",
+                source_path="data/sales.parquet",
+                columns=(
+                    ColumnIR(name="order_id", data_type="int64"),
+                    ColumnIR(name="amount", data_type="float64"),
+                ),
+                dimensions=(
+                    DimensionIR(
+                        name="valid_double",
+                        expr=SemanticBinaryExpr(
+                            op="mul",
+                            left=ColumnExpr(column="amount"),
+                            right=SemanticLiteralExpr(value=2.0),
+                        ),
+                    ),
+                    DimensionIR(
+                        name="bad_agg",
+                        expr=AggExpr(func="sum", column=ColumnExpr(column="amount")),
+                    ),
+                    DimensionIR(
+                        name="bad_cross",
+                        expr=ColumnExpr(table="other", column="x"),
+                    ),
+                    DimensionIR(name="cycle_a", expr=ColumnExpr(column="cycle_b")),
+                    DimensionIR(name="cycle_b", expr=ColumnExpr(column="cycle_a")),
+                ),
+            ),
+        )
+    )
+    bundle = ProjectBundle(
+        ir=ProjectIR(name="partial_dims", semantic=semantic),
+        data_tables={"sales": sales_df},
+    )
+    out = tmp_path / "partial.pbix"
+    diags: list[Diagnostic] = []
+    write_pbix_project(bundle, out, diagnostics=diags)
+
+    warned_sources = {
+        d.span.source
+        for d in diags
+        if d.code == "PBIX_DIMENSIONS_NOT_EMBEDDED" and d.span is not None
+    }
+    assert warned_sources == {
+        "sales.bad_agg",
+        "sales.bad_cross",
+        "sales.cycle_a",
+        "sales.cycle_b",
+    }
+
+    loaded = read_pbix(out)
+    sales_tbl = next(t for t in loaded.ir.semantic.tables if t.name == "sales")
+    assert [d.name for d in sales_tbl.dimensions] == ["valid_double"]
