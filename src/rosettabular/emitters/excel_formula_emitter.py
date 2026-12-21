@@ -78,6 +78,33 @@ _CRITERION_OP_EMIT: dict[BinaryOp, str] = {
 }
 
 _DEFINED_OPS: frozenset[BinaryOp] = frozenset(_OP_EMIT)
+_WILDCARD_CHARS: frozenset[str] = frozenset({"*", "?", "~"})
+_AMBIGUOUS_CRITERION_WORDS: frozenset[str] = frozenset(
+    {
+        "TRUE",
+        "FALSE",
+        "INF",
+        "+INF",
+        "-INF",
+        "INFINITY",
+        "+INFINITY",
+        "-INFINITY",
+        "NAN",
+        "+NAN",
+        "-NAN",
+    }
+)
+
+
+def _is_ambiguous_criterion_str(value: str) -> bool:
+    stripped = value.strip()
+    if stripped.upper() in _AMBIGUOUS_CRITERION_WORDS:
+        return True
+    try:
+        float(stripped)
+        return True
+    except ValueError:
+        return False
 
 
 def _unsupported(code: str, message: str) -> UnsupportedSemanticsError:
@@ -141,23 +168,36 @@ def _emit_criterion(op: BinaryOp, value: LiteralValue) -> str:
             "EXCEL_EMIT_UNSUPPORTED_CRITERION",
             "Blank criteria are outside the formula safe subset",
         )
-    if op == "eq":
-        if isinstance(value, str):
-            if value == "" or value[0] in "<>=":
-                raise _unsupported(
-                    "EXCEL_EMIT_UNSUPPORTED_CRITERION",
-                    f"Equality criterion {value!r} is ambiguous with operator-prefixed "
-                    "criteria strings and is outside the safe subset",
-                )
+    if isinstance(value, str):
+        if value == "":
+            raise _unsupported(
+                "EXCEL_EMIT_UNSUPPORTED_CRITERION",
+                "Empty string criteria are outside the formula safe subset",
+            )
+        if any(ch in _WILDCARD_CHARS for ch in value):
+            raise _unsupported(
+                "EXCEL_EMIT_UNSUPPORTED_CRITERION",
+                f"Wildcard criterion {value!r} is outside the formula safe subset",
+            )
+        if op == "eq" and value[0] in "<>=":
+            raise _unsupported(
+                "EXCEL_EMIT_UNSUPPORTED_CRITERION",
+                f"Equality criterion {value!r} is ambiguous with operator-prefixed "
+                "criteria strings and is outside the safe subset",
+            )
+        if _is_ambiguous_criterion_str(value):
+            raise _unsupported(
+                "EXCEL_EMIT_UNSUPPORTED_CRITERION",
+                f"String criterion {value!r} is ambiguous with numeric or boolean coercion "
+                "in Excel and is outside the safe subset",
+            )
+        if op == "eq":
             return _quote_string(value)
+        return _quote_string(_CRITERION_OP_EMIT[op] + value)
+    if op == "eq":
         return _emit_literal_value(value)
     prefix = _CRITERION_OP_EMIT[op]
-    if isinstance(value, bool):
-        inner = "TRUE" if value else "FALSE"
-    elif isinstance(value, (int, float)):
-        inner = _emit_literal_value(value)
-    else:
-        inner = value
+    inner = _emit_literal_value(value)
     return _quote_string(prefix + inner)
 
 
@@ -216,7 +256,10 @@ def _emit_agg(
         )
     col_str = _emit_sem_column_ref(expr.column, table_name, valid_tables)
     if expr.func == "count":
-        dtype = column_types.get(expr.column.column)
+        if expr.column.table is None or expr.column.table == table_name:
+            dtype = column_types.get(expr.column.column)
+        else:
+            dtype = None
         func = "COUNT" if dtype in _NUMERIC_COUNT_TYPES else "COUNTA"
     elif expr.func in _AGG_EMIT:
         func = _AGG_EMIT[expr.func]
@@ -252,13 +295,35 @@ def _emit_filtered(
                 "EXCEL_EMIT_UNSUPPORTED_FILTER",
                 f"Filter operator '{flt.op}' cannot be expressed as SUMIFS/COUNTIFS criteria",
             )
-        if not isinstance(flt.left, ColumnExpr) or not isinstance(flt.right, SemanticLiteralExpr):
+        if not isinstance(flt.left, ColumnExpr):
+            raise _unsupported(
+                "EXCEL_EMIT_UNSUPPORTED_FILTER",
+                "SUMIFS/COUNTIFS filters must be simple column-to-literal comparisons",
+            )
+        if flt.left.table is not None and flt.left.table != table_name:
+            raise _unsupported(
+                "EXCEL_EMIT_CROSS_TABLE_FILTER",
+                f"SUMIFS/COUNTIFS filter references table '{flt.left.table}' instead of "
+                f"owning table '{table_name}'; cross-table filters are outside the safe subset",
+            )
+        right_val: LiteralValue
+        if isinstance(flt.right, SemanticLiteralExpr):
+            right_val = flt.right.value
+        elif (
+            isinstance(flt.right, SemanticUnaryExpr)
+            and flt.right.op == "neg"
+            and isinstance(flt.right.operand, SemanticLiteralExpr)
+            and isinstance(flt.right.operand.value, (int, float))
+            and not isinstance(flt.right.operand.value, bool)
+        ):
+            right_val = -flt.right.operand.value
+        else:
             raise _unsupported(
                 "EXCEL_EMIT_UNSUPPORTED_FILTER",
                 "SUMIFS/COUNTIFS filters must be simple column-to-literal comparisons",
             )
         range_str = _emit_sem_column_ref(flt.left, table_name, valid_tables)
-        criterion = _emit_criterion(flt.op, flt.right.value)
+        criterion = _emit_criterion(flt.op, right_val)
         pairs.append(f"{range_str}, {criterion}")
     if not pairs:
         raise _unsupported(
@@ -267,6 +332,12 @@ def _emit_filtered(
         )
     joined = ", ".join(pairs)
     if base.func == "sum" and base.column is not None:
+        if base.column.table is not None and base.column.table != table_name:
+            raise _unsupported(
+                "EXCEL_EMIT_CROSS_TABLE_FILTER",
+                f"SUMIFS sum range references table '{base.column.table}' instead of "
+                f"owning table '{table_name}'; cross-table filters are outside the safe subset",
+            )
         sum_str = _emit_sem_column_ref(base.column, table_name, valid_tables)
         return f"SUMIFS({sum_str}, {joined})"
     if base.func == "count" and base.column is None:

@@ -31,6 +31,16 @@ def _escape_m_string(value: str) -> str:
     return value.replace('"', '""')
 
 
+def _format_dax_decl(prefix: str, dax: str) -> list[str]:
+    if "\n" in dax:
+        out = [f"{prefix} = ```"]
+        for dline in dax.split("\n"):
+            out.append(f"\t\t{dline}")
+        out.append("\t\t```")
+        return out
+    return [f"{prefix} = {dax}"]
+
+
 def emit_tmdl(semantic_ir: SemanticIR) -> str:
     """Emit canonical SemanticIR as a TMDL document."""
     blocks: list[str] = []
@@ -46,11 +56,11 @@ def emit_tmdl(semantic_ir: SemanticIR) -> str:
 
         for dim in table.dimensions:
             dax = emit_dax(dim.expr, table_name=table.name, in_row_context=True)
-            lines.append(f"\tcolumn {_quote_name(dim.name)} = {dax}")
+            lines.extend(_format_dax_decl(f"\tcolumn {_quote_name(dim.name)}", dax))
 
         for measure in table.measures:
             dax = emit_dax(measure.expr, table_name=table.name, in_row_context=False)
-            lines.append(f"\tmeasure {_quote_name(measure.name)} = {dax}")
+            lines.extend(_format_dax_decl(f"\tmeasure {_quote_name(measure.name)}", dax))
 
         if table.source_path:
             escaped = _escape_m_string(table.source_path)

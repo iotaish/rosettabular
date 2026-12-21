@@ -19,6 +19,7 @@ from rosettabular.ir import (
     AddColumnStep,
     AggExpr,
     BinaryExpr,
+    BinaryOp,
     ColumnExpr,
     ColumnIR,
     ColumnRefExpr,
@@ -32,15 +33,18 @@ from rosettabular.ir import (
     LiteralExpr,
     MeasureIR,
     MeasureRefExpr,
+    ParseError,
     ProjectIR,
     SemanticBinaryExpr,
     SemanticIfExpr,
     SemanticIR,
     SemanticLiteralExpr,
+    SemanticUnaryExpr,
     SourceStep,
     TableIR,
     UnsupportedSemanticsError,
 )
+from rosettabular.parsers.dax_parser import parse_dax
 from rosettabular.parsers.excel_formula_parser import (
     parse_excel_aggregate_formula,
     parse_excel_row_formula,
@@ -781,3 +785,205 @@ def test_libreoffice_recalculates_written_formulas(tmp_path: Path) -> None:
     assert summary[("sales", "east_sales")] == pytest.approx(120.5 + 180.75 + 0.5)
     assert summary[("sales", "big_orders")] == 2
     assert tiers == ["High", "Low", "High", "Low"]
+
+
+def test_excel_cross_table_sumifs_countifs_rejected_parser_and_emitter() -> None:
+    with pytest.raises(UnsupportedSemanticsError) as exc_p1:
+        parse_excel_aggregate_formula(
+            '=SUMIFS(sales[amount], products[category], "Books")',
+            table_name="sales",
+        )
+    assert exc_p1.value.diagnostic.code == "EXCEL_FORMULA_CROSS_TABLE_FILTER"
+
+    with pytest.raises(UnsupportedSemanticsError) as exc_p2:
+        parse_excel_aggregate_formula(
+            '=COUNTIFS(sales[region], "East", products[category], "Books")',
+            table_name="sales",
+        )
+    assert exc_p2.value.diagnostic.code == "EXCEL_FORMULA_CROSS_TABLE_FILTER"
+
+    with pytest.raises(UnsupportedSemanticsError) as exc_p3:
+        parse_excel_aggregate_formula(
+            '=SUMIFS(products[unit_cost], products[category], "Books")',
+            table_name="sales",
+        )
+    assert exc_p3.value.diagnostic.code == "EXCEL_FORMULA_CROSS_TABLE_FILTER"
+
+    with pytest.raises(UnsupportedSemanticsError) as exc_p4:
+        parse_excel_aggregate_formula(
+            '=SUMIFS(sales[amount], products[category], "Books")',
+            table_name=None,
+        )
+    assert exc_p4.value.diagnostic.code == "EXCEL_FORMULA_CROSS_TABLE_FILTER"
+
+    # Emitter rejects cross-table criteria and cross-table sum range
+    cross_crit = FilteredExpr(
+        expr=AggExpr(func="sum", column=ColumnExpr(column="amount")),
+        filters=(
+            SemanticBinaryExpr(
+                op="eq",
+                left=ColumnExpr(column="category", table="products"),
+                right=SemanticLiteralExpr(value="Books"),
+            ),
+        ),
+    )
+    with pytest.raises(UnsupportedSemanticsError) as exc_e1:
+        emit_excel_aggregate_formula(cross_crit, table_name="sales")
+    assert exc_e1.value.diagnostic.code == "EXCEL_EMIT_CROSS_TABLE_FILTER"
+
+    cross_sum = FilteredExpr(
+        expr=AggExpr(func="sum", column=ColumnExpr(column="unit_cost", table="products")),
+        filters=(
+            SemanticBinaryExpr(
+                op="eq",
+                left=ColumnExpr(column="region"),
+                right=SemanticLiteralExpr(value="East"),
+            ),
+        ),
+    )
+    with pytest.raises(UnsupportedSemanticsError) as exc_e2:
+        emit_excel_aggregate_formula(cross_sum, table_name="sales")
+    assert exc_e2.value.diagnostic.code == "EXCEL_EMIT_CROSS_TABLE_FILTER"
+
+
+def test_excel_spaced_this_row_bracket_unwrapping() -> None:
+    expected = ColumnRefExpr(name="unit price")
+    assert (
+        parse_excel_row_formula(
+            "=[@[unit price]]",
+            table_name="sales",
+            known_columns={"unit price"},
+        )
+        == expected
+    )
+    assert (
+        parse_excel_row_formula(
+            "=sales[@[unit price]]",
+            table_name="sales",
+            known_columns={"unit price"},
+        )
+        == expected
+    )
+
+
+def test_excel_negative_criteria_parser_and_emitter() -> None:
+    expr_neg = parse_excel_aggregate_formula(
+        "=SUMIFS(sales[amount], sales[delta], -5)",
+        table_name="sales",
+    )
+    assert expr_neg == FilteredExpr(
+        expr=AggExpr(func="sum", column=ColumnExpr(column="amount")),
+        filters=(
+            SemanticBinaryExpr(
+                op="eq",
+                left=ColumnExpr(column="delta"),
+                right=SemanticLiteralExpr(value=-5),
+            ),
+        ),
+    )
+    assert emit_excel_aggregate_formula(expr_neg, table_name="sales") == (
+        "=SUMIFS(sales[amount], sales[delta], -5)"
+    )
+
+    expr_eq_neg = parse_excel_aggregate_formula(
+        '=SUMIFS(sales[amount], sales[delta], "=-5")',
+        table_name="sales",
+    )
+    assert expr_eq_neg == expr_neg
+
+    # DAX `>= -5` produces SemanticUnaryExpr("neg", SemanticLiteralExpr(5)); emitter unwraps it
+    dax_neg = parse_dax(
+        "CALCULATE(SUM(sales[amount]), KEEPFILTERS(sales[delta] >= -5))",
+        table_name="sales",
+    )
+    assert isinstance(dax_neg, FilteredExpr)
+    assert isinstance(dax_neg.filters[0], SemanticBinaryExpr)
+    assert isinstance(dax_neg.filters[0].right, SemanticUnaryExpr)
+    emitted = emit_excel_aggregate_formula(dax_neg, table_name="sales")
+    assert emitted == '=SUMIFS(sales[amount], sales[delta], ">=-5")'
+    reparsed = parse_excel_aggregate_formula(emitted, table_name="sales")
+    assert emit_excel_aggregate_formula(reparsed, table_name="sales") == emitted
+
+
+def test_excel_criteria_wildcards_empty_ambiguous_and_huge_int() -> None:
+    # Wildcards rejected in parser
+    for bad in ['"East*"', '"E?st"', '"~*"', '"<>East*"']:
+        with pytest.raises(UnsupportedSemanticsError) as exc_pw:
+            parse_excel_aggregate_formula(
+                f"=COUNTIFS(sales[region], {bad})",
+                table_name="sales",
+            )
+        assert exc_pw.value.diagnostic.code == "EXCEL_FORMULA_UNSUPPORTED_CRITERION"
+
+    # Empty string criteria rejected in parser
+    for empty_crit in ['""', '"<>"']:
+        with pytest.raises(UnsupportedSemanticsError) as exc_pe:
+            parse_excel_aggregate_formula(
+                f"=COUNTIFS(sales[region], {empty_crit})",
+                table_name="sales",
+            )
+        assert exc_pe.value.diagnostic.code == "EXCEL_FORMULA_UNSUPPORTED_CRITERION"
+
+    # Strict numeric regex: "=INF", "=NaN", "=1_000" stay strings (do not become inf/nan/1000)
+    for raw_text in ["INF", "NaN", "1_000"]:
+        parsed = parse_excel_aggregate_formula(
+            f'=COUNTIFS(sales[code], "={raw_text}")',
+            table_name="sales",
+        )
+        assert isinstance(parsed, FilteredExpr)
+        assert isinstance(parsed.filters[0], SemanticBinaryExpr)
+        assert parsed.filters[0].right == SemanticLiteralExpr(value=raw_text)
+
+    # Wildcards, empty string (including <>""), and ambiguous string criteria rejected in emitter
+    bad_emit_cases: list[tuple[BinaryOp, str]] = [
+        ("eq", "East*"),
+        ("ne", "E?st"),
+        ("eq", "~a"),
+        ("eq", ""),
+        ("ne", ""),
+        ("gt", ""),
+        ("eq", "00123"),
+        ("eq", "100"),
+        ("eq", "1_000"),
+        ("eq", "TRUE"),
+        ("ne", "FALSE"),
+        ("eq", "INF"),
+        ("ne", "NaN"),
+    ]
+    for op, val in bad_emit_cases:
+        flt_expr = FilteredExpr(
+            expr=AggExpr(func="count", column=None),
+            filters=(
+                SemanticBinaryExpr(
+                    op=op,
+                    left=ColumnExpr(column="code"),
+                    right=SemanticLiteralExpr(value=val),
+                ),
+            ),
+        )
+        with pytest.raises(UnsupportedSemanticsError) as exc_em:
+            emit_excel_aggregate_formula(flt_expr, table_name="sales")
+        assert exc_em.value.diagnostic.code == "EXCEL_EMIT_UNSUPPORTED_CRITERION"
+
+    # >4300-digit integer raises ParseError instead of uncaught ValueError
+    with pytest.raises(ParseError) as exc_big1:
+        parse_excel_aggregate_formula(f"={'9' * 5000}", table_name="sales")
+    assert exc_big1.value.diagnostic.code == "EXCEL_FORMULA_INVALID_NUMBER"
+
+    with pytest.raises(ParseError) as exc_big2:
+        parse_excel_aggregate_formula(
+            f'=COUNTIFS(sales[amount], ">={"9" * 5000}")',
+            table_name="sales",
+        )
+    assert exc_big2.value.diagnostic.code == "EXCEL_FORMULA_INVALID_NUMBER"
+
+
+def test_excel_cross_table_count_defaults_to_counta() -> None:
+    # Even if owning table 'sales' has numeric 'id', cross-table COUNT(products[id]) must use COUNTA
+    emitted = emit_excel_aggregate_formula(
+        AggExpr(func="count", column=ColumnExpr(column="id", table="products")),
+        table_name="sales",
+        column_types={"id": "int64"},
+        valid_tables={"sales", "products"},
+    )
+    assert emitted == "=COUNTA(products[id])"

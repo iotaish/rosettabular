@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 
 from rosettabular.ir.diagnostics import EmitError, make_diagnostic
@@ -81,6 +82,54 @@ def _emit_string(value: str) -> str:
     return '"' + value.replace('"', '""') + '"'
 
 
+def _collect_columns(expr: SemanticExpr, table_name: str) -> set[tuple[str | None, str]]:
+    if isinstance(expr, ColumnExpr):
+        tbl = None if expr.table == table_name else expr.table
+        return {(tbl, expr.column)}
+    if isinstance(expr, (MeasureRefExpr, SemanticLiteralExpr)):
+        return set()
+    if isinstance(expr, AggExpr):
+        if expr.column is None:
+            return set()
+        return _collect_columns(expr.column, table_name)
+    if isinstance(expr, SemanticBinaryExpr):
+        return _collect_columns(expr.left, table_name) | _collect_columns(expr.right, table_name)
+    if isinstance(expr, SemanticUnaryExpr):
+        return _collect_columns(expr.operand, table_name)
+    if isinstance(expr, SemanticIsNullExpr):
+        return _collect_columns(expr.expr, table_name)
+    if isinstance(expr, DivideExpr):
+        cols = _collect_columns(expr.numerator, table_name) | _collect_columns(
+            expr.denominator, table_name
+        )
+        if expr.alternate is not None:
+            cols |= _collect_columns(expr.alternate, table_name)
+        return cols
+    if isinstance(expr, SemanticIfExpr):
+        return (
+            _collect_columns(expr.condition, table_name)
+            | _collect_columns(expr.then_expr, table_name)
+            | _collect_columns(expr.else_expr, table_name)
+        )
+    if isinstance(expr, FilteredExpr):
+        cols = _collect_columns(expr.expr, table_name)
+        for flt in expr.filters:
+            cols |= _collect_columns(flt, table_name)
+        return cols
+    if isinstance(expr, SwitchExpr):
+        cols = _collect_columns(expr.default, table_name)
+        for case in expr.cases:
+            cols |= _collect_columns(case.condition, table_name)
+            cols |= _collect_columns(case.result, table_name)
+        return cols
+    if isinstance(expr, SemanticFuncExpr):
+        func_cols: set[tuple[str | None, str]] = set()
+        for arg in expr.args:
+            func_cols |= _collect_columns(arg, table_name)
+        return func_cols
+    return set()
+
+
 def emit_dax(
     expr: SemanticExpr,
     *,
@@ -99,6 +148,13 @@ def emit_dax(
         if isinstance(val, bool):
             return "TRUE()" if val else "FALSE()"
         if isinstance(val, (int, float)):
+            if isinstance(val, float) and not math.isfinite(val):
+                raise EmitError(
+                    make_diagnostic(
+                        "DAX_NON_FINITE_FLOAT",
+                        f"Non-finite float literal is not supported in DAX: {val!r}",
+                    )
+                )
             return repr(val)
         return _emit_string(val)
     if isinstance(expr, AggExpr):
@@ -135,6 +191,22 @@ def emit_dax(
         else_s = emit_dax(expr.else_expr, table_name=table_name, in_row_context=in_row_context)
         return f"IF({cond}, {then_s}, {else_s})"
     if isinstance(expr, FilteredExpr):
+        if not expr.filters:
+            raise EmitError(
+                make_diagnostic(
+                    "DAX_EMIT_EMPTY_FILTERS",
+                    "FilteredExpr must contain at least one filter",
+                )
+            )
+        for flt in expr.filters:
+            cols = _collect_columns(flt, table_name)
+            if len(cols) > 1:
+                raise EmitError(
+                    make_diagnostic(
+                        "DAX_EMIT_MULTI_COL_FILTER",
+                        "DAX CALCULATE/KEEPFILTERS boolean filter predicates cannot reference multiple columns",
+                    )
+                )
         base = emit_dax(expr.expr, table_name=table_name, in_row_context=False)
         flt_args = ", ".join(
             f"KEEPFILTERS({emit_dax(flt, table_name=table_name, in_row_context=False)})"
@@ -147,6 +219,13 @@ def emit_dax(
             return f"NOT(ISBLANK({inner}))"
         return f"ISBLANK({inner})"
     if isinstance(expr, SwitchExpr):
+        if not expr.cases:
+            raise EmitError(
+                make_diagnostic(
+                    "DAX_EMIT_EMPTY_SWITCH",
+                    "SwitchExpr must contain at least one case",
+                )
+            )
         parts: list[str] = ["TRUE()"]
         for case in expr.cases:
             parts.append(
@@ -158,9 +237,30 @@ def emit_dax(
         parts.append(emit_dax(expr.default, table_name=table_name, in_row_context=in_row_context))
         return f"SWITCH({', '.join(parts)})"
     if isinstance(expr, SemanticFuncExpr):
+        if expr.func == "concat":
+            if len(expr.args) < 2:
+                raise EmitError(
+                    make_diagnostic(
+                        "DAX_EMIT_INVALID_ARITY",
+                        f"CONCATENATE requires at least 2 arguments, got {len(expr.args)}",
+                    )
+                )
+            emitted_args = [
+                emit_dax(arg, table_name=table_name, in_row_context=in_row_context)
+                for arg in expr.args
+            ]
+            acc = f"CONCATENATE({emitted_args[0]}, {emitted_args[1]})"
+            for extra in emitted_args[2:]:
+                acc = f"CONCATENATE({acc}, {extra})"
+            return acc
+        if len(expr.args) != 1:
+            raise EmitError(
+                make_diagnostic(
+                    "DAX_EMIT_INVALID_ARITY",
+                    f"{_DAX_FUNC_EMIT[expr.func]} requires exactly 1 argument, got {len(expr.args)}",
+                )
+            )
         fn_name = _DAX_FUNC_EMIT[expr.func]
-        arg_list = ", ".join(
-            emit_dax(arg, table_name=table_name, in_row_context=in_row_context) for arg in expr.args
-        )
-        return f"{fn_name}({arg_list})"
+        arg_str = emit_dax(expr.args[0], table_name=table_name, in_row_context=in_row_context)
+        return f"{fn_name}({arg_str})"
     raise EmitError(make_diagnostic("DAX_EMIT_ERROR", f"Unsupported SemanticExpr: {expr!r}"))

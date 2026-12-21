@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -39,6 +40,13 @@ class SemanticLiteralExpr(BaseModel):
 
     kind: Literal["literal"] = "literal"
     value: LiteralValue
+
+    @field_validator("value")
+    @classmethod
+    def _reject_non_finite_float(cls, value: LiteralValue) -> LiteralValue:
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ValueError(f"Non-finite float literal is not allowed: {value!r}")
+        return value
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, SemanticLiteralExpr):
@@ -113,7 +121,7 @@ class FilteredExpr(BaseModel):
 
     kind: Literal["filtered"] = "filtered"
     expr: SemanticExpr
-    filters: tuple[SemanticExpr, ...]
+    filters: tuple[SemanticExpr, ...] = Field(min_length=1)
 
 
 class SemanticIsNullExpr(BaseModel):
@@ -141,7 +149,7 @@ class SwitchExpr(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     kind: Literal["switch"] = "switch"
-    cases: tuple[SwitchCase, ...]
+    cases: tuple[SwitchCase, ...] = Field(min_length=1)
     default: SemanticExpr
 
 
@@ -245,6 +253,11 @@ class SemanticIR(BaseModel):
     @field_validator("tables")
     @classmethod
     def _sort_tables(cls, tables: tuple[TableIR, ...]) -> tuple[TableIR, ...]:
+        seen: set[str] = set()
+        for table in tables:
+            if table.name in seen:
+                raise ValueError(f"Duplicate table name in SemanticIR: '{table.name}'")
+            seen.add(table.name)
         return tuple(sorted(tables, key=lambda t: t.name))
 
     @field_validator("relationships")
