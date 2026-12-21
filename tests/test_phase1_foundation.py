@@ -212,3 +212,41 @@ def test_excel_to_parquet_diagnostics(tmp_path: Path) -> None:
     assert conv_exc.value.diagnostic.span is not None
     assert conv_exc.value.diagnostic.span.line == 2
     assert conv_exc.value.diagnostic.span.column == 1
+
+
+def test_excel_to_parquet_mixed_date_datetime_and_numeric_sheet_name(tmp_path: Path) -> None:
+    xlsx_path = tmp_path / "dates_and_numeric_sheet.xlsx"
+    wb = openpyxl.Workbook()
+    ws0 = wb.active
+    assert ws0 is not None
+    ws0.title = "First"
+    ws0.append(["id"])
+    ws0.append([99])
+
+    ws_num = wb.create_sheet(title="2024")
+    ws_num.append(["id", "ts"])
+    ws_num.append([1, dt.date(2024, 5, 1)])
+    ws_num.append([2, dt.datetime(2024, 5, 2, 14, 30, 15)])
+    wb.save(xlsx_path)
+    wb.close()
+
+    # Numeric sheet name "2024" must be resolved by name, not treated as index 2024.
+    pq_2024 = excel_to_parquet(xlsx_path, tmp_path / "out_2024.parquet", sheet="2024")
+    df_2024 = pl.read_parquet(pq_2024)
+    assert df_2024.schema["ts"] == pl.Datetime
+    assert df_2024["ts"].to_list() == [
+        dt.datetime(2024, 5, 1, 0, 0, 0),
+        dt.datetime(2024, 5, 2, 14, 30, 15),
+    ]
+
+    # Numeric string "0" still falls back to index 0 when no sheet is named "0".
+    pq_first = excel_to_parquet(xlsx_path, tmp_path / "out_first.parquet", sheet="0")
+    df_first = pl.read_parquet(pq_first)
+    assert df_first["id"].to_list() == [99]
+
+    # Corrupt workbook raises ParseError("EXCEL_READ_ERROR").
+    bad_xlsx = tmp_path / "corrupt.xlsx"
+    bad_xlsx.write_bytes(b"not a zip archive")
+    with pytest.raises(RosettabularError) as bad_exc:
+        excel_to_parquet(bad_xlsx, tmp_path / "bad.parquet")
+    assert bad_exc.value.diagnostic.code == "EXCEL_READ_ERROR"
