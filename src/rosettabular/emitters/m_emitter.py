@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 
 from rosettabular.ir.diagnostics import EmitError, make_diagnostic
@@ -31,6 +32,7 @@ from rosettabular.ir.etl_ir import (
     JoinStep,
     LiteralExpr,
     LiteralTableStep,
+    LiteralValue,
     RenameColumnsStep,
     ReplaceTextStep,
     SelectColumnsStep,
@@ -102,37 +104,79 @@ _M_SCALAR_FUNC_EMIT: dict[EtlFuncName, str] = {
 
 _SIMPLE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
+_M_KEYWORDS: frozenset[str] = frozenset(
+    {
+        "and",
+        "as",
+        "each",
+        "else",
+        "error",
+        "false",
+        "if",
+        "in",
+        "is",
+        "let",
+        "meta",
+        "not",
+        "null",
+        "or",
+        "otherwise",
+        "section",
+        "shared",
+        "then",
+        "true",
+        "try",
+        "type",
+    }
+)
 
-def _escape_string(value: str) -> str:
+
+def _escape_m_content(value: str) -> str:
     # Escape '#(' first so literal text like "#(lf)" survives a roundtrip, then
     # control characters as M escape sequences, then double quotes.
     escaped = value.replace("#(", "#(#)(")
     escaped = escaped.replace("\r", "#(cr)").replace("\n", "#(lf)").replace("\t", "#(tab)")
-    return '"' + escaped.replace('"', '""') + '"'
+    return escaped.replace('"', '""')
+
+
+def _escape_string(value: str) -> str:
+    return '"' + _escape_m_content(value) + '"'
 
 
 def _format_ident(name: str) -> str:
-    if _SIMPLE_IDENT_RE.match(name):
+    if _SIMPLE_IDENT_RE.match(name) and name not in _M_KEYWORDS:
         return name
-    return '#"' + name.replace('"', '""') + '"'
+    return '#"' + _escape_m_content(name) + '"'
 
 
 def _format_string_list(values: tuple[str, ...]) -> str:
     return "{" + ", ".join(_escape_string(v) for v in values) + "}"
 
 
+def _emit_literal_value(val: LiteralValue) -> str:
+    if val is None:
+        return "null"
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, float):
+        if not math.isfinite(val):
+            raise EmitError(
+                make_diagnostic(
+                    "M_EMIT_EXPR_ERROR",
+                    f"Non-finite float literal {val!r} cannot be emitted",
+                )
+            )
+        return repr(val)
+    if isinstance(val, int):
+        return repr(val)
+    return _escape_string(val)
+
+
 def _emit_expr(expr: EtlExpr) -> str:
     if isinstance(expr, ColumnRefExpr):
         return f"[{_format_ident(expr.name)}]"
     if isinstance(expr, LiteralExpr):
-        val = expr.value
-        if val is None:
-            return "null"
-        if isinstance(val, bool):
-            return "true" if val else "false"
-        if isinstance(val, (int, float)):
-            return repr(val)
-        return _escape_string(val)
+        return _emit_literal_value(expr.value)
     if isinstance(expr, BinaryExpr):
         op = _M_OP_EMIT[expr.op]
         return f"({_emit_expr(expr.left)} {op} {_emit_expr(expr.right)})"
@@ -153,6 +197,13 @@ def _emit_expr(expr: EtlExpr) -> str:
     if isinstance(expr, FuncCallExpr):
         fn = _M_SCALAR_FUNC_EMIT[expr.func]
         if expr.func == "concat":
+            if not expr.args:
+                raise EmitError(
+                    make_diagnostic(
+                        "M_EMIT_FUNC_ERROR",
+                        "Function 'concat' expects at least 1 argument, got 0",
+                    )
+                )
             args_str = ", ".join(_emit_expr(a) for a in expr.args)
             return f"{fn}({{{args_str}}})"
         if len(expr.args) != 1:
@@ -167,7 +218,16 @@ def _emit_expr(expr: EtlExpr) -> str:
 
 
 def _topo_sort_pipelines(pipelines: tuple[EtlPipeline, ...]) -> list[EtlPipeline]:
-    by_name = {p.name: p for p in pipelines}
+    by_name: dict[str, EtlPipeline] = {}
+    for p in pipelines:
+        if p.name in by_name:
+            raise EmitError(
+                make_diagnostic(
+                    "M_EMIT_DUPLICATE_PIPELINE",
+                    f"Duplicate pipeline name '{p.name}'",
+                )
+            )
+        by_name[p.name] = p
     visited: set[str] = set()
     visiting: set[str] = set()
     result: list[EtlPipeline] = []
@@ -199,11 +259,37 @@ def _topo_sort_pipelines(pipelines: tuple[EtlPipeline, ...]) -> list[EtlPipeline
     return result
 
 
-def _emit_pipeline_let(pipeline: EtlPipeline, indent: str = "    ") -> str:
+def _choose_step_prefix(reserved_names: set[str]) -> str:
+    prefix = "Step"
+    while any(name.startswith(prefix) for name in reserved_names):
+        prefix = f"_{prefix}"
+    return prefix
+
+
+def _emit_pipeline_let(
+    pipeline: EtlPipeline,
+    indent: str = "    ",
+    step_prefix: str = "Step",
+) -> str:
+    if not pipeline.steps:
+        raise EmitError(
+            make_diagnostic(
+                "M_EMIT_EMPTY_PIPELINE",
+                f"Pipeline '{pipeline.name}' has no steps",
+            )
+        )
+    if not isinstance(pipeline.steps[0], (SourceStep, LiteralTableStep, ConcatStep)):
+        raise EmitError(
+            make_diagnostic(
+                "M_EMIT_SOURCE_ERROR",
+                f"Pipeline '{pipeline.name}' must start with a SourceStep, "
+                "LiteralTableStep, or ConcatStep",
+            )
+        )
     bindings: list[str] = []
     prev_step = ""
     for idx, step in enumerate(pipeline.steps, start=1):
-        step_name = f"Step{idx}"
+        step_name = f"{step_prefix}{idx}"
         if isinstance(step, LiteralTableStep):
             if idx != 1:
                 raise EmitError(
@@ -212,24 +298,50 @@ def _emit_pipeline_let(pipeline: EtlPipeline, indent: str = "    ") -> str:
                         "LiteralTableStep must be the first step of a pipeline",
                     )
                 )
+            if len(set(step.columns)) != len(step.columns):
+                raise EmitError(
+                    make_diagnostic(
+                        "M_EMIT_LITERAL_TABLE_ERROR",
+                        "LiteralTableStep contains duplicate column names",
+                    )
+                )
+            if not step.columns and step.rows:
+                raise EmitError(
+                    make_diagnostic(
+                        "M_EMIT_LITERAL_TABLE_ERROR",
+                        "LiteralTableStep cannot have rows without columns",
+                    )
+                )
             rows_str = ", ".join(
-                "{" + ", ".join(_emit_expr(LiteralExpr(value=v)) for v in row) + "}"
-                for row in step.rows
+                "{" + ", ".join(_emit_literal_value(v) for v in row) + "}" for row in step.rows
             )
             rhs = f"Table.FromRows({{{rows_str}}}, {_format_string_list(step.columns)})"
             bindings.append(f"{indent}{step_name} = {rhs}")
             prev_step = step_name
         elif isinstance(step, SourceStep):
+            if idx != 1:
+                raise EmitError(
+                    make_diagnostic(
+                        "M_EMIT_SOURCE_ERROR",
+                        "SourceStep must be the first step of a pipeline",
+                    )
+                )
             if step.format == "parquet":
                 rhs = f"Parquet.Document(File.Contents({_escape_string(step.path)}))"
             elif step.format == "csv":
                 rhs = f"Table.PromoteHeaders(Csv.Document(File.Contents({_escape_string(step.path)})), [PromoteAllScalars=true])"
             else:
-                sheet = step.sheet or "Sheet1"
+                if step.sheet is None:
+                    raise EmitError(
+                        make_diagnostic(
+                            "M_EMIT_EXCEL_SHEET_REQUIRED",
+                            "Excel SourceStep requires an explicit sheet name",
+                        )
+                    )
                 rhs = (
                     f"Table.PromoteHeaders("
                     f"Excel.Workbook(File.Contents({_escape_string(step.path)}), null, true)"
-                    f'{{[Item={_escape_string(sheet)}, Kind="Sheet"]}}[Data], '
+                    f'{{[Item={_escape_string(step.sheet)}, Kind="Sheet"]}}[Data], '
                     f"[PromoteAllScalars=true])"
                 )
             bindings.append(f"{indent}{step_name} = {rhs}")
@@ -243,6 +355,13 @@ def _emit_pipeline_let(pipeline: EtlPipeline, indent: str = "    ") -> str:
             bindings.append(f"{indent}{step_name} = {rhs}")
             prev_step = step_name
         elif isinstance(step, CastColumnsStep):
+            if len({c.column for c in step.casts}) != len(step.casts):
+                raise EmitError(
+                    make_diagnostic(
+                        "M_EMIT_CAST_ERROR",
+                        "CastColumnsStep contains duplicate target column names",
+                    )
+                )
             pairs = ", ".join(
                 f"{{{_escape_string(c.column)}, {_M_TYPE_EMIT[c.data_type]}}}" for c in step.casts
             )
@@ -257,14 +376,14 @@ def _emit_pipeline_let(pipeline: EtlPipeline, indent: str = "    ") -> str:
             bindings.append(f"{indent}{step_name} = {rhs}")
             prev_step = step_name
         elif isinstance(step, JoinStep):
-            join_name = f"Step{idx}_Join"
+            join_name = f"{step_prefix}{idx}_Join"
             join_rhs = (
                 f"Table.NestedJoin({prev_step}, {_format_string_list(step.left_on)}, "
                 f"{_format_ident(step.right_pipeline)}, {_format_string_list(step.right_on)}, "
                 f"{_escape_string('joined')}, {_M_JOIN_KIND_EMIT[step.how]})"
             )
             bindings.append(f"{indent}{join_name} = {join_rhs}")
-            if step.right_columns:
+            if step.right_columns is not None:
                 col_list = _format_string_list(step.right_columns)
                 expand_rhs = (
                     f"Table.ExpandTableColumn({join_name}, {_escape_string('joined')}, "
@@ -313,6 +432,13 @@ def _emit_pipeline_let(pipeline: EtlPipeline, indent: str = "    ") -> str:
             bindings.append(f"{indent}{step_name} = {rhs}")
             prev_step = step_name
         elif isinstance(step, RenameColumnsStep):
+            if len({r.old_name for r in step.mapping}) != len(step.mapping):
+                raise EmitError(
+                    make_diagnostic(
+                        "M_EMIT_RENAME_ERROR",
+                        "RenameColumnsStep contains duplicate source column names",
+                    )
+                )
             pairs = ", ".join(
                 f"{{{_escape_string(r.old_name)}, {_escape_string(r.new_name)}}}"
                 for r in step.mapping
@@ -328,11 +454,32 @@ def _emit_pipeline_let(pipeline: EtlPipeline, indent: str = "    ") -> str:
             if step.columns is None:
                 rhs = f"Table.Distinct({prev_step})"
             else:
+                if not step.columns:
+                    raise EmitError(
+                        make_diagnostic(
+                            "M_EMIT_DISTINCT_ERROR",
+                            "DistinctStep.columns cannot be empty (use None for all columns)",
+                        )
+                    )
                 rhs = f"Table.Distinct({prev_step}, {_format_string_list(step.columns)})"
             bindings.append(f"{indent}{step_name} = {rhs}")
             prev_step = step_name
         elif isinstance(step, FillNullStep):
-            lit_expr = _emit_expr(LiteralExpr(value=step.value))
+            if not step.columns:
+                raise EmitError(
+                    make_diagnostic(
+                        "M_EMIT_FILL_NULL_ERROR",
+                        "FillNullStep requires at least one target column",
+                    )
+                )
+            if step.value is None:
+                raise EmitError(
+                    make_diagnostic(
+                        "M_EMIT_FILL_NULL_ERROR",
+                        "FillNullStep.value cannot be None",
+                    )
+                )
+            lit_expr = _emit_literal_value(step.value)
             rhs = (
                 f"Table.ReplaceValue({prev_step}, null, {lit_expr}, "
                 f"Replacer.ReplaceValue, {_format_string_list(step.columns)})"
@@ -340,6 +487,13 @@ def _emit_pipeline_let(pipeline: EtlPipeline, indent: str = "    ") -> str:
             bindings.append(f"{indent}{step_name} = {rhs}")
             prev_step = step_name
         elif isinstance(step, ReplaceTextStep):
+            if not step.columns:
+                raise EmitError(
+                    make_diagnostic(
+                        "M_EMIT_REPLACE_TEXT_ERROR",
+                        "ReplaceTextStep requires at least one target column",
+                    )
+                )
             rhs = (
                 f"Table.ReplaceValue({prev_step}, {_escape_string(step.old)}, "
                 f"{_escape_string(step.new)}, Replacer.ReplaceText, "
@@ -348,6 +502,20 @@ def _emit_pipeline_let(pipeline: EtlPipeline, indent: str = "    ") -> str:
             bindings.append(f"{indent}{step_name} = {rhs}")
             prev_step = step_name
         elif isinstance(step, ConcatStep):
+            if idx != 1:
+                raise EmitError(
+                    make_diagnostic(
+                        "M_EMIT_SOURCE_ERROR",
+                        "ConcatStep must be the first step of a pipeline",
+                    )
+                )
+            if not step.pipelines:
+                raise EmitError(
+                    make_diagnostic(
+                        "M_EMIT_CONCAT_ERROR",
+                        "ConcatStep requires at least one pipeline",
+                    )
+                )
             items = ", ".join(_format_ident(p) for p in step.pipelines)
             rhs = f"Table.Combine({{{items}}})"
             bindings.append(f"{indent}{step_name} = {rhs}")
@@ -369,10 +537,18 @@ def emit_m(etl_ir: EtlIR) -> str:
     if not etl_ir.pipelines:
         raise EmitError(make_diagnostic("M_EMIT_EMPTY", "Cannot emit empty EtlIR"))
     ordered = _topo_sort_pipelines(etl_ir.pipelines)
+    reserved_names: set[str] = {p.name for p in ordered}
+    for pipeline in ordered:
+        for step in pipeline.steps:
+            if isinstance(step, JoinStep):
+                reserved_names.add(step.right_pipeline)
+            elif isinstance(step, ConcatStep):
+                reserved_names.update(step.pipelines)
+    step_prefix = _choose_step_prefix(reserved_names)
     if len(ordered) == 1:
-        return _emit_pipeline_let(ordered[0]) + "\n"
+        return _emit_pipeline_let(ordered[0], step_prefix=step_prefix) + "\n"
     blocks = [
-        f"shared {_format_ident(pipeline.name)} = {_emit_pipeline_let(pipeline)};"
+        f"shared {_format_ident(pipeline.name)} = {_emit_pipeline_let(pipeline, step_prefix=step_prefix)};"
         for pipeline in ordered
     ]
     return "section Section1;\n\n" + "\n\n".join(blocks) + "\n"

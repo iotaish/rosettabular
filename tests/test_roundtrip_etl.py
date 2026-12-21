@@ -4,30 +4,44 @@ from __future__ import annotations
 
 import ast
 import base64
+import datetime as dt
 import json
+import math
 import zlib
 from pathlib import Path
 from typing import cast
 
 import polars as pl
 import pytest
+from pydantic import ValidationError
 
 from rosettabular.emitters.m_emitter import emit_m
 from rosettabular.emitters.polars_emitter import emit_polars
-from rosettabular.ir.diagnostics import ParseError, UnsupportedSemanticsError
+from rosettabular.ir.diagnostics import EmitError, ParseError, UnsupportedSemanticsError
 from rosettabular.ir.etl_ir import (
     AddColumnStep,
+    BinaryExpr,
     CastColumnsStep,
+    ColumnCast,
+    ColumnRefExpr,
+    ColumnRename,
     ConcatStep,
+    DistinctStep,
     DropColumnsStep,
     EtlIR,
     EtlPipeline,
+    FillNullStep,
     FilterRowsStep,
+    FuncCallExpr,
+    IsNullExpr,
     JoinStep,
     LiteralExpr,
     LiteralTableStep,
+    RenameColumnsStep,
     ReplaceTextStep,
+    SelectColumnsStep,
     SourceStep,
+    UnaryExpr,
 )
 from rosettabular.parsers.m_parser import parse_m
 from rosettabular.parsers.polars_parser import parse_polars
@@ -777,3 +791,865 @@ def test_polars_parse_invalid_registry_diagnostics() -> None:
     with pytest.raises(ParseError) as exc:
         parse_polars(duplicate, source_name="bad3.py")
     assert exc.value.diagnostic.code == "POLARS_DUPLICATE_REGISTRY"
+
+    duplicate_empty = (
+        "import polars as pl\n\n"
+        "_rosettabular_pipeline_names = {}\n"
+        "_rosettabular_pipeline_names = {}\n\n"
+        "a = (\n    pl.scan_parquet('data/a.parquet')\n)\n"
+    )
+    with pytest.raises(ParseError) as exc_empty:
+        parse_polars(duplicate_empty, source_name="bad4.py")
+    assert exc_empty.value.diagnostic.code == "POLARS_DUPLICATE_REGISTRY"
+
+
+def test_m_transform_column_types_three_arg_culture() -> None:
+    m_source = (
+        "let\n"
+        '    Source = Parquet.Document(File.Contents("data/a.parquet")),\n'
+        '    Typed = Table.TransformColumnTypes(Source, {{"id", Int64.Type}, {"amount", type number}}, "en-US")\n'
+        "in\n"
+        "    Typed\n"
+    )
+    ir = parse_m(m_source, source_name="culture.m")
+    cast_step = ir.pipelines[0].steps[1]
+    assert isinstance(cast_step, CastColumnsStep)
+    assert cast_step.casts == (
+        ColumnCast(column="id", data_type="int64"),
+        ColumnCast(column="amount", data_type="float64"),
+    )
+
+
+def test_m_let_dataflow_wiring_and_rejection() -> None:
+    # Duplicate binding in let block.
+    dup = (
+        "let\n"
+        '    Source = Parquet.Document(File.Contents("a.parquet")),\n'
+        '    Source = Table.SelectColumns(Source, {"a"})\n'
+        "in\n"
+        "    Source\n"
+    )
+    with pytest.raises(ParseError) as exc_dup:
+        parse_m(dup, source_name="dup.m")
+    assert exc_dup.value.diagnostic.code == "M_DUPLICATE_STEP"
+
+    # Dead / unused binding (in references earlier step).
+    dead = (
+        "let\n"
+        '    Source = Parquet.Document(File.Contents("a.parquet")),\n'
+        '    Unused = Table.SelectColumns(Source, {"a"})\n'
+        "in\n"
+        "    Source\n"
+    )
+    with pytest.raises(UnsupportedSemanticsError) as exc_dead:
+        parse_m(dead, source_name="dead.m")
+    assert exc_dead.value.diagnostic.code == "M_NON_LINEAR_PIPELINE"
+
+    # Branching (same step referenced twice).
+    branch = (
+        "let\n"
+        '    Source = Parquet.Document(File.Contents("a.parquet")),\n'
+        '    Left = Table.SelectColumns(Source, {"a"}),\n'
+        '    Right = Table.SelectColumns(Source, {"b"})\n'
+        "in\n"
+        "    Right\n"
+    )
+    with pytest.raises(UnsupportedSemanticsError) as exc_branch:
+        parse_m(branch, source_name="branch.m")
+    assert exc_branch.value.diagnostic.code == "M_NON_LINEAR_PIPELINE"
+
+    # Undefined / external input table in non-head step.
+    undef = (
+        "let\n"
+        '    Source = Parquet.Document(File.Contents("a.parquet")),\n'
+        '    Sel = Table.SelectColumns(ExternalTable, {"a"})\n'
+        "in\n"
+        "    Sel\n"
+    )
+    with pytest.raises(ParseError) as exc_undef:
+        parse_m(undef, source_name="undef.m")
+    assert exc_undef.value.diagnostic.code == "M_UNKNOWN_STEP"
+
+    # Non-adjacent Table.ExpandTableColumn.
+    non_adj = (
+        "let\n"
+        '    Source = Parquet.Document(File.Contents("a.parquet")),\n'
+        '    Joined = Table.NestedJoin(Source, {"id"}, dim, {"id"}, "j", JoinKind.LeftOuter),\n'
+        "    Filtered = Table.SelectRows(Joined, each [id] > 0),\n"
+        '    Expanded = Table.ExpandTableColumn(Joined, "j", {"name"}, {"name"})\n'
+        "in\n"
+        "    Expanded\n"
+    )
+    with pytest.raises(UnsupportedSemanticsError) as exc_orphan:
+        parse_m(non_adj, source_name="orphan.m")
+    assert exc_orphan.value.diagnostic.code == "M_ORPHAN_EXPAND"
+
+    # Out-of-order head step.
+    out_of_order = (
+        "let\n"
+        '    Sel = Table.SelectColumns(Source, {"a"}),\n'
+        '    Source = Parquet.Document(File.Contents("a.parquet"))\n'
+        "in\n"
+        "    Sel\n"
+    )
+    with pytest.raises(UnsupportedSemanticsError) as exc_order:
+        parse_m(out_of_order, source_name="order.m")
+    assert exc_order.value.diagnostic.code == "M_NON_LINEAR_PIPELINE"
+
+    # Duplicate shared pipeline names in section document.
+    dup_pipe = (
+        "section Section1;\n"
+        'shared a = let\n    S = Parquet.Document(File.Contents("a.parquet"))\nin\n    S;\n'
+        'shared a = let\n    S = Parquet.Document(File.Contents("b.parquet"))\nin\n    S;\n'
+    )
+    with pytest.raises(ParseError) as exc_dp:
+        parse_m(dup_pipe, source_name="dup_pipe.m")
+    assert exc_dp.value.diagnostic.code == "M_DUPLICATE_PIPELINE"
+
+    # Double PromoteHeaders is rejected.
+    double_promote = (
+        "let\n"
+        '    Source = Excel.Workbook(File.Contents("a.xlsx"), null, true),\n'
+        '    Sheet = Source{[Item="S1",Kind="Sheet"]}[Data],\n'
+        "    P1 = Table.PromoteHeaders(Sheet, [PromoteAllScalars=true]),\n"
+        "    P2 = Table.PromoteHeaders(P1, [PromoteAllScalars=true])\n"
+        "in\n"
+        "    P2\n"
+    )
+    with pytest.raises(UnsupportedSemanticsError) as exc_p2:
+        parse_m(double_promote, source_name="p2.m")
+    assert exc_p2.value.diagnostic.code == "M_UNSUPPORTED_PROMOTE_HEADERS"
+
+    # Inline Excel navigation enforces Kind="Sheet" and [Data].
+    bad_inline_kind = (
+        "let\n"
+        '    Source = Excel.Workbook(File.Contents("a.xlsx"), null, true){[Item="Tbl",Kind="Table"]}[Data]\n'
+        "in\n"
+        "    Source\n"
+    )
+    with pytest.raises(UnsupportedSemanticsError) as exc_ik:
+        parse_m(bad_inline_kind, source_name="ik.m")
+    assert exc_ik.value.diagnostic.code == "M_UNSUPPORTED_NAVIGATION"
+
+    bad_inline_no_data = (
+        "let\n"
+        '    Source = Excel.Workbook(File.Contents("a.xlsx"), null, true){[Item="S1",Kind="Sheet"]}\n'
+        "in\n"
+        "    Source\n"
+    )
+    with pytest.raises(UnsupportedSemanticsError) as exc_ind:
+        parse_m(bad_inline_no_data, source_name="ind.m")
+    assert exc_ind.value.diagnostic.code == "M_UNSUPPORTED_NAVIGATION"
+
+    # Non-default Csv.Document options are rejected.
+    bad_csv_delim = (
+        "let\n"
+        '    Source = Csv.Document(File.Contents("a.csv"), [Delimiter=";", Encoding=65001])\n'
+        "in\n"
+        "    Source\n"
+    )
+    with pytest.raises(UnsupportedSemanticsError) as exc_csv:
+        parse_m(bad_csv_delim, source_name="csv.m")
+    assert exc_csv.value.diagnostic.code == "M_UNSUPPORTED_CSV_OPTION"
+
+    # Default Csv.Document options (null / Delimiter=",") are accepted.
+    ok_csv = (
+        'let\n    Source = Csv.Document(File.Contents("a.csv"), [Delimiter=","])\nin\n    Source\n'
+    )
+    assert isinstance(parse_m(ok_csv).pipelines[0].steps[0], SourceStep)
+
+
+def test_m_not_operator_precedence() -> None:
+    m_source = (
+        "let\n"
+        '    Source = Parquet.Document(File.Contents("a.parquet")),\n'
+        "    F1 = Table.SelectRows(Source, each not [a] = null),\n"
+        "    F2 = Table.SelectRows(F1, each [a] = not [b]),\n"
+        '    F3 = Table.SelectRows(F2, each (not ([region] = "Test")))\n'
+        "in\n"
+        "    F3\n"
+    )
+    ir = parse_m(m_source, source_name="not_prec.m")
+    steps = ir.pipelines[0].steps
+    f1 = steps[1]
+    assert isinstance(f1, FilterRowsStep)
+    assert f1.predicate == IsNullExpr(
+        expr=UnaryExpr(op="not", operand=ColumnRefExpr(name="a")), negated=False
+    )
+    f2 = steps[2]
+    assert isinstance(f2, FilterRowsStep)
+    assert f2.predicate == BinaryExpr(
+        op="eq",
+        left=ColumnRefExpr(name="a"),
+        right=UnaryExpr(op="not", operand=ColumnRefExpr(name="b")),
+    )
+    f3 = steps[3]
+    assert isinstance(f3, FilterRowsStep)
+    assert f3.predicate == UnaryExpr(
+        op="not",
+        operand=BinaryExpr(
+            op="eq", left=ColumnRefExpr(name="region"), right=LiteralExpr(value="Test")
+        ),
+    )
+
+
+def test_polars_default_join_how_is_inner() -> None:
+    polars_source = (
+        "import polars as pl\n\n"
+        'dim = pl.scan_parquet("dim.parquet")\n'
+        'fact = pl.scan_parquet("fact.parquet").join(dim, on="id")\n'
+    )
+    ir = parse_polars(polars_source, source_name="join_default.py")
+    join_step = ir.pipelines[1].steps[1]
+    assert isinstance(join_step, JoinStep)
+    assert join_step.how == "inner"
+    assert join_step.right_columns is None
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        'df = pl.scan_parquet("a.parquet", n_rows=10)',
+        'df = pl.scan_csv("a.csv", separator=";")',
+        'df = pl.read_excel("a.xlsx").lazy()',
+        'df = pl.read_excel("a.xlsx", sheet_name="S1", engine="calamine").lazy()',
+        'df = pl.scan_parquet("a.parquet").select(["a"], extra=1)',
+        'df = pl.scan_parquet("a.parquet").filter(pl.col("a") > 1, pl.col("b") > 2)',
+        'df = pl.scan_parquet("a.parquet").group_by(["a"], maintain_order=True).agg([pl.len().alias("n")])',
+        'df = pl.scan_parquet("a.parquet").sort(["a"], nulls_last=True)',
+        'df = pl.scan_parquet("a.parquet").sort(["a"], maintain_order=True)',
+        'df = pl.scan_parquet("a.parquet").unique(subset=["a"], keep="first")',
+        'df = pl.scan_parquet("a.parquet").unique(maintain_order=True)',
+        'a = pl.scan_parquet("a.parquet")\nb = pl.concat([a], how="horizontal")',
+        'df = pl.scan_parquet("a.parquet").with_columns(pl.concat_str([pl.col("a")], ignore_nulls=False).alias("x"))',
+        'df = pl.scan_parquet("a.parquet").with_columns(pl.concat_str([pl.col("a")], separator="-").alias("x"))',
+        'df = pl.scan_parquet("a.parquet").with_columns(pl.col("a").str.strip_chars("x").alias("x"))',
+        'df = pl.scan_parquet("a.parquet").with_columns(pl.col("a").cast(pl.Int64, strict=False).alias("a"))',
+        'df = pl.scan_parquet("a.parquet").cast({"a": pl.Decimal(10, 2)})',
+        'df = pl.scan_parquet("a.parquet").cast({"a": pl.Datetime("ms")})',
+        'df = pl.scan_parquet("a.parquet").filter(pl.col("a") == None)',
+        'df = pl.scan_parquet("a.parquet").filter(pl.col("a") != None)',
+        'df = pl.scan_parquet("a.parquet").with_columns(pl.lit(1, dtype=pl.Int64).alias("x"))',
+    ],
+)
+def test_polars_dropped_kwargs_and_null_comparison_rejected(snippet: str) -> None:
+    src = f"import polars as pl\n{snippet}\n"
+    with pytest.raises(UnsupportedSemanticsError):
+        parse_polars(src, source_name="bad_args.py")
+
+
+def test_polars_parallel_with_columns_conflict_rejected() -> None:
+    ref_earlier = (
+        "import polars as pl\n"
+        'df = pl.scan_parquet("a.parquet").with_columns([\n'
+        '    (pl.col("a") + 1).alias("x"),\n'
+        '    (pl.col("x") * 2).alias("y"),\n'
+        "])\n"
+    )
+    with pytest.raises(UnsupportedSemanticsError) as exc1:
+        parse_polars(ref_earlier, source_name="par1.py")
+    assert exc1.value.diagnostic.code == "POLARS_PARALLEL_WITH_COLUMNS"
+
+    dup_target = (
+        "import polars as pl\n"
+        'df = pl.scan_parquet("a.parquet").with_columns([\n'
+        '    (pl.col("a") + 1).alias("x"),\n'
+        '    (pl.col("b") + 2).alias("x"),\n'
+        "])\n"
+    )
+    with pytest.raises(UnsupportedSemanticsError) as exc2:
+        parse_polars(dup_target, source_name="par2.py")
+    assert exc2.value.diagnostic.code == "POLARS_PARALLEL_WITH_COLUMNS"
+
+    # Independent multi-expression with_columns remains accepted.
+    independent = (
+        "import polars as pl\n"
+        'df = pl.scan_parquet("a.parquet").with_columns([\n'
+        '    (pl.col("a") + 1).alias("x"),\n'
+        '    (pl.col("b") + 2).alias("y"),\n'
+        "])\n"
+    )
+    ir = parse_polars(independent, source_name="par_ok.py")
+    assert len(ir.pipelines[0].steps) == 3
+
+
+def test_negative_fill_null_roundtrip() -> None:
+    m_source = (
+        "let\n"
+        '    Source = Table.FromRows({{null, null}, {5, 1.5}}, {"i", "f"}),\n'
+        '    F1 = Table.ReplaceValue(Source, null, -1, Replacer.ReplaceValue, {"i"}),\n'
+        '    F2 = Table.ReplaceValue(F1, null, -2.5, Replacer.ReplaceValue, {"f"})\n'
+        "in\n"
+        "    F2\n"
+    )
+    ir1 = parse_m(m_source, source_name="neg_fill.m")
+    assert ir1.pipelines[0].steps[1] == FillNullStep(op="fill_null", columns=("i",), value=-1)
+    assert ir1.pipelines[0].steps[2] == FillNullStep(op="fill_null", columns=("f",), value=-2.5)
+
+    polars_code = emit_polars(ir1)
+    ir2 = parse_polars(polars_code, source_name="neg_fill.py")
+    assert ir2 == ir1
+    m_code = emit_m(ir2)
+    assert parse_m(m_code, source_name="neg_fill2.m") == ir1
+
+    ns: dict[str, object] = {}
+    exec(compile(polars_code, "<neg_fill>", "exec"), ns)
+    df = cast(pl.LazyFrame, ns["main"]).collect()
+    assert df["i"].to_list() == [-1, 5]
+    assert df["f"].to_list() == [-2.5, 1.5]
+
+    # fill_null(None) is rejected in both parsers.
+    bad_m = (
+        "let\n"
+        '    Source = Parquet.Document(File.Contents("a.parquet")),\n'
+        '    F = Table.ReplaceValue(Source, null, null, Replacer.ReplaceValue, {"i"})\n'
+        "in\n"
+        "    F\n"
+    )
+    with pytest.raises(UnsupportedSemanticsError):
+        parse_m(bad_m)
+    bad_py = 'import polars as pl\ndf = pl.scan_parquet("a.parquet").with_columns(pl.col("i").fill_null(None))\n'
+    with pytest.raises(UnsupportedSemanticsError):
+        parse_polars(bad_py)
+
+
+def test_polars2_safe_casts_execute_and_roundtrip(tmp_path: Path) -> None:
+    pq_path = tmp_path / "casts.parquet"
+    pl.DataFrame(
+        {
+            "d_str": ["2026-01-15", None],
+            "dt_str": ["2026-01-15 10:30:00", None],
+            "b_str": ["true", "False"],
+            "b_int": [1, 0],
+            "d_from_dt": [dt.datetime(2026, 5, 20, 8, 0, 0), None],
+            "d_native": [dt.date(2026, 2, 1), None],
+            "dt_native": [dt.datetime(2026, 2, 1, 12, 0, 0), None],
+            "b_native": [True, False],
+            "n_str": ["10", "20"],
+        }
+    ).write_parquet(pq_path)
+
+    m_source = (
+        "let\n"
+        f'    Source = Parquet.Document(File.Contents("{pq_path}")),\n'
+        "    Typed = Table.TransformColumnTypes(Source, {\n"
+        '        {"d_str", type date},\n'
+        '        {"dt_str", type datetime},\n'
+        '        {"b_str", type logical},\n'
+        '        {"b_int", type logical},\n'
+        '        {"d_from_dt", type date},\n'
+        '        {"d_native", type date},\n'
+        '        {"dt_native", type datetime},\n'
+        '        {"b_native", type logical},\n'
+        '        {"n_str", Int64.Type}\n'
+        "    }),\n"
+        '    Added = Table.AddColumn(Typed, "expr_bool", each Logical.From([b_int]))\n'
+        "in\n"
+        "    Added\n"
+    )
+    ir1 = parse_m(m_source, source_name="casts.m")
+    polars_code = emit_polars(ir1)
+    ast.parse(polars_code)
+    assert parse_polars(polars_code, source_name="casts.py") == ir1
+    assert emit_polars(parse_polars(polars_code)) == polars_code
+
+    ns: dict[str, object] = {}
+    exec(compile(polars_code, "<casts>", "exec"), ns)
+    df = cast(pl.LazyFrame, ns["main"]).collect()
+    assert df["d_str"].to_list() == [dt.date(2026, 1, 15), None]
+    assert df["dt_str"].to_list() == [dt.datetime(2026, 1, 15, 10, 30, 0), None]
+    assert df["b_str"].to_list() == [True, False]
+    assert df["b_int"].to_list() == [True, False]
+    assert df["d_from_dt"].to_list() == [dt.date(2026, 5, 20), None]
+    assert df["d_native"].to_list() == [dt.date(2026, 2, 1), None]
+    assert df["dt_native"].to_list() == [dt.datetime(2026, 2, 1, 12, 0, 0), None]
+    assert df["b_native"].to_list() == [True, False]
+    assert df["n_str"].to_list() == [10, 20]
+    assert df["expr_bool"].to_list() == [True, False]
+
+
+def test_date_part_arithmetic_no_int8_overflow(tmp_path: Path) -> None:
+    pq_path = tmp_path / "dates.parquet"
+    pl.DataFrame({"d": [dt.date(2026, 12, 31)]}).write_parquet(pq_path)
+
+    m_source = (
+        "let\n"
+        f'    Source = Parquet.Document(File.Contents("{pq_path}")),\n'
+        '    Added = Table.AddColumn(Source, "prod", each Date.Month([d]) * Date.Day([d]))\n'
+        "in\n"
+        "    Added\n"
+    )
+    ir1 = parse_m(m_source, source_name="date_mul.m")
+    polars_code = emit_polars(ir1)
+    assert parse_polars(polars_code, source_name="date_mul.py") == ir1
+
+    ns: dict[str, object] = {}
+    exec(compile(polars_code, "<date_mul>", "exec"), ns)
+    df = cast(pl.LazyFrame, ns["main"]).collect()
+    assert df["prod"].to_list() == [372]
+    assert df["prod"].dtype == pl.Int64
+
+
+def test_text_combine_null_handling_in_polars(tmp_path: Path) -> None:
+    pq_path = tmp_path / "txt.parquet"
+    pl.DataFrame({"a": ["hi", None], "b": ["!", "ok"]}).write_parquet(pq_path)
+    m_source = (
+        "let\n"
+        f'    Source = Parquet.Document(File.Contents("{pq_path}")),\n'
+        '    Added = Table.AddColumn(Source, "c", each Text.Combine({[a], [b]}))\n'
+        "in\n"
+        "    Added\n"
+    )
+    ir = parse_m(m_source)
+    polars_code = emit_polars(ir)
+    assert "ignore_nulls=True" in polars_code
+    assert parse_polars(polars_code) == ir
+    ns: dict[str, object] = {}
+    exec(compile(polars_code, "<txt>", "exec"), ns)
+    df = cast(pl.LazyFrame, ns["main"]).collect()
+    assert df["c"].to_list() == ["hi!", "ok"]
+
+
+def test_scientific_notation_nonfinite_huge_int_and_depth_guards() -> None:
+    m_sci = (
+        "let\n"
+        '    Source = Table.FromRows({{1e-05, 2.5E+3}}, {"small", "big"}),\n'
+        '    Added = Table.AddColumn(Source, "eps", each [small] + 0.00001)\n'
+        "in\n"
+        "    Added\n"
+    )
+    ir1 = parse_m(m_sci, source_name="sci.m")
+    m_rt = emit_m(ir1)
+    assert parse_m(m_rt, source_name="sci2.m") == ir1
+    py_rt = emit_polars(ir1)
+    assert parse_polars(py_rt, source_name="sci.py") == ir1
+
+    # Overflow to inf in scientific notation -> M_INVALID_NUMBER.
+    m_inf = (
+        "let\n"
+        '    Source = Parquet.Document(File.Contents("a.parquet")),\n'
+        '    Added = Table.AddColumn(Source, "x", each 1e400)\n'
+        "in\n"
+        "    Added\n"
+    )
+    with pytest.raises(ParseError) as exc_inf:
+        parse_m(m_inf, source_name="inf.m")
+    assert exc_inf.value.diagnostic.code == "M_INVALID_NUMBER"
+
+    # Huge integer (>4300 digits) -> M_INVALID_NUMBER.
+    huge = "9" * 5000
+    m_huge = (
+        "let\n"
+        '    Source = Parquet.Document(File.Contents("a.parquet")),\n'
+        f'    Added = Table.AddColumn(Source, "x", each {huge})\n'
+        "in\n"
+        "    Added\n"
+    )
+    with pytest.raises(ParseError) as exc_huge:
+        parse_m(m_huge, source_name="huge.m")
+    assert exc_huge.value.diagnostic.code == "M_INVALID_NUMBER"
+
+    # Embedded JSON NaN / Infinity rejected.
+    raw_nan = b"[[NaN]]"
+    comp = zlib.compressobj(wbits=-15)
+    b64_nan = base64.b64encode(comp.compress(raw_nan) + comp.flush()).decode("ascii")
+    m_nan_emb = (
+        "let\n"
+        f'    Source = Table.FromRows(Json.Document(Binary.Decompress(Binary.FromText("{b64_nan}", BinaryEncoding.Base64), Compression.Deflate)), type table [a = _t])\n'
+        "in\n"
+        "    Source\n"
+    )
+    with pytest.raises(UnsupportedSemanticsError) as exc_emb:
+        parse_m(m_nan_emb, source_name="nan_emb.m")
+    assert exc_emb.value.diagnostic.code == "M_INVALID_EMBEDDED_TABLE"
+
+    # Polars non-finite float rejected.
+    py_inf = 'import polars as pl\ndf = pl.scan_parquet("a.parquet").with_columns(pl.lit(1e400).alias("x"))\n'
+    with pytest.raises(ParseError) as exc_py_inf:
+        parse_polars(py_inf, source_name="inf.py")
+    assert exc_py_inf.value.diagnostic.code == "POLARS_INVALID_NUMBER"
+
+    # Excessive expression depth raises ParseError (not RecursionError).
+    deep_m = (
+        "let\n"
+        '    Source = Parquet.Document(File.Contents("a.parquet")),\n'
+        f'    Added = Table.AddColumn(Source, "x", each {"(" * 250}1{")" * 250})\n'
+        "in\n"
+        "    Added\n"
+    )
+    with pytest.raises(ParseError) as exc_dm:
+        parse_m(deep_m, source_name="deep.m")
+    assert exc_dm.value.diagnostic.code == "M_EXPRESSION_TOO_DEEP"
+
+    deep_py = (
+        "import polars as pl\n"
+        f'df = pl.scan_parquet("a.parquet").with_columns(({"-" * 250}pl.col("a")).alias("x"))\n'
+    )
+    with pytest.raises(ParseError) as exc_dp:
+        parse_polars(deep_py, source_name="deep.py")
+    assert exc_dp.value.diagnostic.code == "POLARS_EXPRESSION_TOO_DEEP"
+
+
+def test_m_keyword_and_escape_identifier_quoting_roundtrip() -> None:
+    ir = EtlIR(
+        pipelines=(
+            EtlPipeline(
+                name="in",
+                steps=(
+                    SourceStep(op="source", format="parquet", path="a.parquet"),
+                    AddColumnStep(
+                        op="add_column",
+                        name='col#(lf)\nwith\t"quotes"',
+                        expr=ColumnRefExpr(name="let"),
+                    ),
+                ),
+            ),
+            EtlPipeline(
+                name="ref#(lf)\tname",
+                steps=(ConcatStep(op="concat", pipelines=("in",)),),
+            ),
+        )
+    )
+    m_code = emit_m(ir)
+    assert 'shared #"in" =' in m_code
+    assert 'shared #"ref#(#)(lf)#(tab)name" =' in m_code
+    assert '[#"let"]' in m_code
+    ir2 = parse_m(m_code, source_name="kw.m")
+    assert ir2 == ir
+    assert emit_m(ir2) == m_code
+
+
+def test_m_step_prefix_avoids_shadowing_shared_pipeline() -> None:
+    ir = EtlIR(
+        pipelines=(
+            EtlPipeline(
+                name="Step1",
+                steps=(SourceStep(op="source", format="parquet", path="dim.parquet"),),
+            ),
+            EtlPipeline(
+                name="fact",
+                steps=(
+                    SourceStep(op="source", format="parquet", path="fact.parquet"),
+                    JoinStep(
+                        op="join",
+                        right_pipeline="Step1",
+                        left_on=("id",),
+                        right_on=("id",),
+                        how="left",
+                        right_columns=("val",),
+                    ),
+                ),
+            ),
+        )
+    )
+    m_code = emit_m(ir)
+    assert "    _Step1 = " in m_code
+    assert "    _Step2_Join = " in m_code
+    assert "    Step1 = " not in m_code
+    ir2 = parse_m(m_code, source_name="shadow.m")
+    assert ir2 == ir
+    assert emit_m(ir2) == m_code
+
+
+def test_polars_external_pipeline_sanitization_and_collision_avoidance() -> None:
+    ir = EtlIR(
+        pipelines=(
+            EtlPipeline(
+                name="Supply Analytics",
+                steps=(
+                    SourceStep(op="source", format="parquet", path="fact.parquet"),
+                    JoinStep(
+                        op="join",
+                        right_pipeline="Supply_Analytics",
+                        left_on=("id",),
+                        right_on=("id",),
+                        how="left",
+                        right_columns=("val",),
+                    ),
+                ),
+            ),
+            EtlPipeline(
+                name="merged",
+                steps=(
+                    ConcatStep(
+                        op="concat", pipelines=("Supply Analytics", "2024 External", "class")
+                    ),
+                ),
+            ),
+        )
+    )
+    code = emit_polars(ir)
+    ast.parse(code)
+    assert "_rosettabular_pipeline_names" in code
+    ir2 = parse_polars(code, source_name="ext.py")
+    assert ir2 == ir
+    assert emit_polars(ir2) == code
+
+
+def test_join_overlapping_and_empty_right_columns_roundtrip(tmp_path: Path) -> None:
+    left_pq = tmp_path / "left.parquet"
+    right_pq = tmp_path / "right.parquet"
+    pl.DataFrame({"id": [1, 2], "lval": [10, 20]}).write_parquet(left_pq)
+    pl.DataFrame({"id": [1, 2], "rval": ["a", "b"], "extra": [100, 200]}).write_parquet(right_pq)
+
+    # Overlapping right_columns includes key column "id".
+    ir_overlap = EtlIR(
+        pipelines=(
+            EtlPipeline(
+                name="right_tbl",
+                steps=(SourceStep(op="source", format="parquet", path=str(right_pq)),),
+            ),
+            EtlPipeline(
+                name="joined",
+                steps=(
+                    SourceStep(op="source", format="parquet", path=str(left_pq)),
+                    JoinStep(
+                        op="join",
+                        right_pipeline="right_tbl",
+                        left_on=("id",),
+                        right_on=("id",),
+                        how="inner",
+                        right_columns=("id", "rval"),
+                    ),
+                ),
+            ),
+        )
+    )
+    py_overlap = emit_polars(ir_overlap)
+    ns: dict[str, object] = {}
+    exec(compile(py_overlap, "<overlap>", "exec"), ns)
+    df_overlap = cast(pl.LazyFrame, ns["joined"]).collect()
+    assert df_overlap.columns == ["id", "lval", "rval"]
+
+    # Empty right_columns=() is distinct from right_columns=None in both M and Polars.
+    ir_empty = EtlIR(
+        pipelines=(
+            EtlPipeline(
+                name="right_tbl",
+                steps=(SourceStep(op="source", format="parquet", path=str(right_pq)),),
+            ),
+            EtlPipeline(
+                name="joined_empty",
+                steps=(
+                    SourceStep(op="source", format="parquet", path=str(left_pq)),
+                    JoinStep(
+                        op="join",
+                        right_pipeline="right_tbl",
+                        left_on=("id",),
+                        right_on=("id",),
+                        how="inner",
+                        right_columns=(),
+                    ),
+                ),
+            ),
+            EtlPipeline(
+                name="joined_none",
+                steps=(
+                    SourceStep(op="source", format="parquet", path=str(left_pq)),
+                    JoinStep(
+                        op="join",
+                        right_pipeline="right_tbl",
+                        left_on=("id",),
+                        right_on=("id",),
+                        how="inner",
+                        right_columns=None,
+                    ),
+                ),
+            ),
+        )
+    )
+    m_code = emit_m(ir_empty)
+    assert 'Table.ExpandTableColumn(Step2_Join, "joined", {}, {})' in m_code
+    assert parse_m(m_code) == ir_empty
+
+    py_code = emit_polars(ir_empty)
+    assert parse_polars(py_code) == ir_empty
+    ns2: dict[str, object] = {}
+    exec(compile(py_code, "<empty_join>", "exec"), ns2)
+    df_empty = cast(pl.LazyFrame, ns2["joined_empty"]).collect()
+    assert df_empty.columns == ["id", "lval"]
+
+
+def test_ir_validators_and_boundary_rejections() -> None:
+    # Pydantic IR model validations.
+    with pytest.raises(ValidationError):
+        LiteralExpr(value=float("nan"))
+    with pytest.raises(ValidationError):
+        LiteralExpr(value=float("inf"))
+    with pytest.raises(ValidationError):
+        FillNullStep(columns=("a",), value=float("nan"))
+    with pytest.raises(ValidationError):
+        FillNullStep(columns=(), value=0)
+    with pytest.raises(ValidationError):
+        FillNullStep(columns=("a",), value=None)
+    with pytest.raises(ValidationError):
+        LiteralTableStep(columns=("a", "a"), rows=((1, 2),))
+    with pytest.raises(ValidationError):
+        LiteralTableStep(columns=(), rows=((),))
+    with pytest.raises(ValidationError):
+        LiteralTableStep(columns=("a",), rows=((float("inf"),),))
+    with pytest.raises(ValidationError):
+        CastColumnsStep(
+            casts=(
+                ColumnCast(column="a", data_type="int64"),
+                ColumnCast(column="a", data_type="string"),
+            )
+        )
+    with pytest.raises(ValidationError):
+        RenameColumnsStep(
+            mapping=(
+                ColumnRename(old_name="a", new_name="b"),
+                ColumnRename(old_name="a", new_name="c"),
+            )
+        )
+    with pytest.raises(ValidationError):
+        ConcatStep(pipelines=())
+    with pytest.raises(ValidationError):
+        DistinctStep(columns=())
+    with pytest.raises(ValidationError):
+        ReplaceTextStep(columns=(), old="a", new="b")
+    with pytest.raises(ValidationError):
+        FuncCallExpr(func="concat", args=())
+    with pytest.raises(ValidationError):
+        EtlIR(
+            pipelines=(
+                EtlPipeline(name="p", steps=(SourceStep(format="parquet", path="a.parquet"),)),
+                EtlPipeline(name="p", steps=(SourceStep(format="parquet", path="b.parquet"),)),
+            )
+        )
+
+    # Parser boundaries raise RosettabularError (not ValidationError).
+    m_invalid_cases = [
+        "let S = Table.Combine({}) in S",
+        'let S = Parquet.Document(File.Contents("a.parquet")), D = Table.Distinct(S, {}) in D',
+        'let S = Parquet.Document(File.Contents("a.parquet")), R = Table.ReplaceValue(S, null, 0, Replacer.ReplaceValue, {}) in R',
+        'let S = Parquet.Document(File.Contents("a.parquet")), R = Table.ReplaceValue(S, "a", "b", Replacer.ReplaceText, {}) in R',
+        'let S = Parquet.Document(File.Contents("a.parquet")), A = Table.AddColumn(S, "c", each Text.Combine({})) in A',
+        'let S = Table.FromRows({{1, 2}}, {"a", "a"}) in S',
+        'let S = Parquet.Document(File.Contents("a.parquet")), T = Table.TransformColumnTypes(S, {{"a", Int64.Type}, {"a", type text}}) in T',
+        'let S = Parquet.Document(File.Contents("a.parquet")), R = Table.RenameColumns(S, {{"a", "b"}, {"a", "c"}}) in R',
+    ]
+    for m_bad in m_invalid_cases:
+        with pytest.raises((ParseError, UnsupportedSemanticsError)):
+            parse_m(m_bad)
+
+    py_invalid_cases = [
+        "import polars as pl\na = pl.concat([])\n",
+        'import polars as pl\na = pl.scan_parquet("a.parquet").unique(subset=[])\n',
+        'import polars as pl\na = pl.scan_parquet("a.parquet").with_columns([])\n',
+        'import polars as pl\na = pl.scan_parquet("a.parquet").with_columns(pl.concat_str([]).alias("c"))\n',
+        'import polars as pl\na = pl.LazyFrame({"x": [1], "x": [2]})\n',
+        'import polars as pl\na = pl.scan_parquet("a.parquet").cast({"x": pl.Int64, "x": pl.String})\n',
+        'import polars as pl\na = pl.scan_parquet("a.parquet").rename({"x": "y", "x": "z"})\n',
+        'import polars as pl\na = pl.scan_parquet("a.parquet")\na = pl.scan_parquet("b.parquet")\n',
+    ]
+    for py_bad in py_invalid_cases:
+        with pytest.raises((ParseError, UnsupportedSemanticsError)):
+            parse_polars(py_bad)
+
+    # Emitter boundaries raise EmitError even for model_construct-built invalid IR.
+    no_sheet_ir = EtlIR(
+        pipelines=(
+            EtlPipeline(
+                name="excel_no_sheet",
+                steps=(SourceStep(op="source", format="excel", path="a.xlsx", sheet=None),),
+            ),
+        )
+    )
+    with pytest.raises(EmitError) as exc_me:
+        emit_m(no_sheet_ir)
+    assert exc_me.value.diagnostic.code == "M_EMIT_EXCEL_SHEET_REQUIRED"
+    with pytest.raises(EmitError) as exc_pe:
+        emit_polars(no_sheet_ir)
+    assert exc_pe.value.diagnostic.code == "POLARS_EMIT_EXCEL_SHEET_REQUIRED"
+
+    bad_ir_cases = [
+        EtlIR.model_construct(
+            pipelines=(
+                EtlPipeline(name="p", steps=(SourceStep(format="parquet", path="a.parquet"),)),
+                EtlPipeline(name="p", steps=(SourceStep(format="parquet", path="b.parquet"),)),
+            )
+        ),
+        EtlIR(pipelines=(EtlPipeline(name="empty", steps=()),)),
+        EtlIR(pipelines=(EtlPipeline(name="no_head", steps=(SelectColumnsStep(columns=("a",)),)),)),
+        EtlIR.model_construct(
+            pipelines=(
+                EtlPipeline.model_construct(
+                    name="nan_lit",
+                    steps=(
+                        SourceStep(format="parquet", path="a.parquet"),
+                        AddColumnStep.model_construct(
+                            op="add_column",
+                            name="x",
+                            expr=LiteralExpr.model_construct(kind="literal", value=math.nan),
+                        ),
+                    ),
+                ),
+            )
+        ),
+        EtlIR.model_construct(
+            pipelines=(
+                EtlPipeline.model_construct(
+                    name="empty_concat",
+                    steps=(ConcatStep.model_construct(op="concat", pipelines=()),),
+                ),
+            )
+        ),
+        EtlIR.model_construct(
+            pipelines=(
+                EtlPipeline.model_construct(
+                    name="empty_distinct",
+                    steps=(
+                        SourceStep(format="parquet", path="a.parquet"),
+                        DistinctStep.model_construct(op="distinct", columns=()),
+                    ),
+                ),
+            )
+        ),
+        EtlIR.model_construct(
+            pipelines=(
+                EtlPipeline.model_construct(
+                    name="empty_fill",
+                    steps=(
+                        SourceStep(format="parquet", path="a.parquet"),
+                        FillNullStep.model_construct(op="fill_null", columns=(), value=0),
+                    ),
+                ),
+            )
+        ),
+        EtlIR.model_construct(
+            pipelines=(
+                EtlPipeline.model_construct(
+                    name="empty_replace",
+                    steps=(
+                        SourceStep(format="parquet", path="a.parquet"),
+                        ReplaceTextStep.model_construct(
+                            op="replace_text", columns=(), old="a", new="b"
+                        ),
+                    ),
+                ),
+            )
+        ),
+        EtlIR.model_construct(
+            pipelines=(
+                EtlPipeline.model_construct(
+                    name="empty_concat_str",
+                    steps=(
+                        SourceStep(format="parquet", path="a.parquet"),
+                        AddColumnStep.model_construct(
+                            op="add_column",
+                            name="c",
+                            expr=FuncCallExpr.model_construct(
+                                kind="func_call", func="concat", args=()
+                            ),
+                        ),
+                    ),
+                ),
+            )
+        ),
+    ]
+    for bad_ir in bad_ir_cases:
+        with pytest.raises(EmitError):
+            emit_m(bad_ir)
+        with pytest.raises(EmitError):
+            emit_polars(bad_ir)
