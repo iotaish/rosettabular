@@ -1,6 +1,6 @@
 # rosettabular
 
-`rosettabular` は、Excel / Power BI（`PBIP`・`.pbit`・`.pbix` 読込・`.xlsx`）と、実行可能な `uv` Python プロジェクト（Parquet・Polars・Malloy / DuckDB）を**共通中間表現（IR）**経由で丸ごと双方向トランスパイルする CLI ツールおよびライブラリである。
+`rosettabular` は、Excel / Power BI（`PBIP`・`.pbit`・`.pbix`・`.xlsx`）と、実行可能な `uv` Python プロジェクト（Parquet・Polars・Malloy / DuckDB）を**共通中間表現（IR）**経由で丸ごと双方向トランスパイルする CLI ツールおよびライブラリである。
 
 ## 目次 <!-- omit in toc -->
 
@@ -88,7 +88,7 @@
 
 ### 4.3. Excel 数式トラック（構造化参照 ⇔ IR）
 
-v0.5 で追加。Excel のライブ数式を IR 経由で往復させ、Excel 上でデータを編集しても再計算されるワークブックを生成する。サブセット外の数式は黙って誤訳せず、セルアドレス（例: `Summary!C2`）を持つ `Diagnostic`（読込時は warning として `ProjectIR.diagnostics` に収集しスキップ、書込時は静的値フォールバックの注記） を返す。
+v0.5.0 で追加。Excel のライブ数式を IR 経由で往復させ、Excel 上でデータを編集しても再計算されるワークブックを生成する。サブセット外の数式は黙って誤訳せず、セルアドレス（例: `Summary!C2`）を持つ `Diagnostic`（読込時は warning として `ProjectIR.diagnostics` に収集しスキップ、書込時は静的値フォールバックの注記） を返す。
 
 1. **構造化参照**: `Table[Column]`（列全体）、`Table[@Column]` / `[@Column]` / `Table[[#This Row],[Column]]`（この行）。`#All` 等の項目指定子・A1 形式参照・名前付き範囲は対象外。テーブル名・コラム名はエスケープ不要な安全な文字集合に限定する。
 1. **集計コンテキスト**（`Summary` シートの値セルなど）→ `SemanticIR` のメジャー:

@@ -1,14 +1,15 @@
 [build-system]
-requires = ["uv_build"]
+requires = ["uv_build>=0.6,<0.14"]
 build-backend = "uv_build"
 
 [project]
 name = "rosettabular"
-version = "0.4.0"
+version = "0.5.0"
 description = "Bidirectional transpiler between Excel/Power BI (M, DAX, TMDL) and Parquet/Polars/Malloy (DuckDB) via a canonical IR"
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"
+license-files = ["LICENSE"]
 authors = [{ name = "iotaish" }]
 keywords = ["powerbi", "excel", "polars", "malloy", "duckdb", "transpiler", "tmdl", "dax", "parquet"]
 classifiers = [
@@ -25,7 +26,6 @@ dependencies = [
     "polars>=2.2.0",
     "pydantic>=2.14.4",
     "typer>=0.29.5",
-    "xlsxwriter>=3.3.7",
 ]
 
 [project.optional-dependencies]
