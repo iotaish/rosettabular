@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - English `README.md` with PyPI / Python / CI / MIT badges, Japanese `README.ja.md`, and `CHANGELOG.md`.
 - Python 3.13 and 3.14 support in CI matrix and package classifiers.
+- `.pbix` embedding for same-table calculated columns (`DimensionIR`, materialized in dependency order and re-stamped as `Type = 2` DAX columns) and explicit ETL M partition queries (`Partition.QueryDefinition` via `emit_m`, with auxiliary pipelines stored in the model `Expression` table and `PBIX_AUXILIARY_M_EMBEDDED_AS_EXPRESSION` warning).
 
 ## [0.5.0] - 2026-12-21
 
