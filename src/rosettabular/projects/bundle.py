@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import polars as pl
 from polars.datatypes import DataTypeClass
@@ -15,9 +15,11 @@ from rosettabular.ir import (
     EtlPipeline,
     EtlStep,
     ProjectIR,
+    RosettabularError,
     SemanticIR,
     SourceStep,
     TableIR,
+    make_diagnostic,
 )
 
 _IR_TO_POLARS: dict[DataType, pl.DataType | DataTypeClass] = {
@@ -70,11 +72,45 @@ class ProjectBundle:
     data_tables: dict[str, pl.DataFrame] = field(default_factory=dict)
 
 
+def safe_child_path(base_dir: Path, filename: str, *, label: str) -> Path:
+    """Resolve a direct child path under ``base_dir``, rejecting traversal attempts."""
+    if (
+        not filename
+        or filename in {".", ".."}
+        or "/" in filename
+        or "\\" in filename
+        or ".." in filename
+        or "\x00" in filename
+    ):
+        raise RosettabularError(
+            make_diagnostic(
+                "IO_UNSAFE_PATH",
+                f"Unsafe {label} name {filename!r}",
+                source=str(base_dir),
+                line=1,
+                column=1,
+            )
+        )
+    base_resolved = base_dir.resolve()
+    candidate = (base_dir / filename).resolve()
+    if not candidate.is_relative_to(base_resolved) or candidate == base_resolved:
+        raise RosettabularError(
+            make_diagnostic(
+                "IO_UNSAFE_PATH",
+                f"Path for {label} escapes base directory: {filename!r}",
+                source=str(base_dir),
+                line=1,
+                column=1,
+            )
+        )
+    return base_dir / filename
+
+
 def _resolve_table_name(raw_path: str, fallback_name: str, available: set[str]) -> str | None:
     if fallback_name in available:
         return fallback_name
-    stem = Path(raw_path).stem
-    if stem in available:
+    stem = PureWindowsPath(raw_path).stem if raw_path else ""
+    if stem and stem in available:
         return stem
     return None
 
@@ -131,9 +167,9 @@ def ensure_bundle_layers(bundle: ProjectBundle, *, data_dir_prefix: str = "data"
                 else table.source_path or f"{data_dir_prefix}/{table.name}.parquet"
             )
             cols = table.columns
-            if not cols and table.name in bundle.data_tables:
+            if not cols and matched is not None and matched in bundle.data_tables:
                 cols = infer_table_ir_from_df(
-                    table.name, bundle.data_tables[table.name], src_path
+                    table.name, bundle.data_tables[matched], src_path
                 ).columns
             new_tables.append(
                 TableIR(
