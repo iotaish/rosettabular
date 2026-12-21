@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 
@@ -102,6 +103,11 @@ def _tokenize(
             col = 1
             continue
         if ch == "/" and i + 1 < n and source[i + 1] == "/":
+            while i < n and source[i] != "\n":
+                i += 1
+                col += 1
+            continue
+        if ch == "-" and i + 1 < n and source[i + 1] == "-":
             while i < n and source[i] != "\n":
                 i += 1
                 col += 1
@@ -215,6 +221,15 @@ def _tokenize(
                 while i < n and source[i].isdigit():
                     i += 1
                     col += 1
+            if i < n and source[i] in "eE":
+                j = i + 1
+                if j < n and source[j] in "+-":
+                    j += 1
+                if j < n and source[j].isdigit():
+                    while j < n and source[j].isdigit():
+                        j += 1
+                    col += j - i
+                    i = j
             tokens.append(_Token("NUMBER", source[start:i], start_ln, start_cl))
             continue
         if ch.isalpha() or ch == "_":
@@ -358,7 +373,22 @@ class _DaxParser:
         if tok.kind == "OP" and tok.value in op_map:
             self._advance()
             right = self._parse_additive()
-            return SemanticBinaryExpr(kind="binary", op=op_map[tok.value], left=left, right=right)
+            op = op_map[tok.value]
+            if op in {"eq", "ne"} and (
+                (isinstance(left, SemanticLiteralExpr) and left.value is None)
+                or (isinstance(right, SemanticLiteralExpr) and right.value is None)
+            ):
+                raise UnsupportedSemanticsError(
+                    make_diagnostic(
+                        "DAX_BLANK_COMPARISON",
+                        "Comparing against BLANK() with '=' or '<>' has DAX-specific coercion semantics outside the safe subset",
+                        source=self._source_name,
+                        line=tok.line,
+                        column=tok.column,
+                        hint="Use ISBLANK(...) or NOT(ISBLANK(...))",
+                    )
+                )
+            return SemanticBinaryExpr(kind="binary", op=op, left=left, right=right)
         return left
 
     def _parse_additive(self) -> SemanticExpr:
@@ -401,9 +431,32 @@ class _DaxParser:
             return expr
         if tok.kind == "NUMBER":
             self._advance()
-            if "." in tok.value:
-                return SemanticLiteralExpr(kind="literal", value=float(tok.value))
-            return SemanticLiteralExpr(kind="literal", value=int(tok.value))
+            if "." in tok.value or "e" in tok.value or "E" in tok.value:
+                fval = float(tok.value)
+                if not math.isfinite(fval):
+                    raise ParseError(
+                        make_diagnostic(
+                            "DAX_NON_FINITE_NUMBER",
+                            f"Non-finite floating-point literal: {tok.value!r}",
+                            source=self._source_name,
+                            line=tok.line,
+                            column=tok.column,
+                        )
+                    )
+                return SemanticLiteralExpr(kind="literal", value=fval)
+            try:
+                ival = int(tok.value)
+            except ValueError as exc:
+                raise ParseError(
+                    make_diagnostic(
+                        "DAX_INVALID_NUMBER",
+                        f"Invalid integer literal: {exc}",
+                        source=self._source_name,
+                        line=tok.line,
+                        column=tok.column,
+                    )
+                ) from exc
+            return SemanticLiteralExpr(kind="literal", value=ival)
         if tok.kind == "STRING":
             self._advance()
             return SemanticLiteralExpr(kind="literal", value=tok.value)
@@ -481,13 +534,35 @@ class _DaxParser:
             return SemanticLiteralExpr(kind="literal", value=None)
 
         if func == "COUNTROWS":
-            _ = self._expect_table_name()
+            tbl_tok = self._peek()
+            tbl = self._expect_table_name()
             self._expect("OP", ")")
+            if self._table_name is not None and tbl != self._table_name:
+                raise UnsupportedSemanticsError(
+                    make_diagnostic(
+                        "DAX_CROSS_TABLE_COUNTROWS",
+                        f"COUNTROWS({tbl}) references table '{tbl}' instead of owning table '{self._table_name}'",
+                        source=self._source_name,
+                        line=tbl_tok.line,
+                        column=tbl_tok.column,
+                    )
+                )
             return AggExpr(kind="agg", func="count", column=None)
 
         if func in _SIMPLE_AGGS:
+            col_tok = self._peek()
             col_expr = self._parse_column_arg(func, name_tok)
             self._expect("OP", ")")
+            if self._table_name is not None and col_expr.table is not None:
+                raise UnsupportedSemanticsError(
+                    make_diagnostic(
+                        "DAX_CROSS_TABLE_AGG",
+                        f"{func}({col_expr.table}[{col_expr.column}]) aggregates across tables, which is outside the safe subset",
+                        source=self._source_name,
+                        line=col_tok.line,
+                        column=col_tok.column,
+                    )
+                )
             return AggExpr(kind="agg", func=_SIMPLE_AGGS[func], column=col_expr)
 
         if func == "RELATED":
@@ -590,10 +665,23 @@ class _DaxParser:
 
         if func in _SCALAR_FUNCS:
             mapped_func = _SCALAR_FUNCS[func]
-            fn_args: list[SemanticExpr] = [self._parse_or()]
-            while self._match_op(","):
+            fn_args: list[SemanticExpr] = []
+            if not (self._peek().kind == "OP" and self._peek().value == ")"):
                 fn_args.append(self._parse_or())
+                while self._match_op(","):
+                    fn_args.append(self._parse_or())
             self._expect("OP", ")")
+            expected_arity = 2 if func == "CONCATENATE" else 1
+            if len(fn_args) != expected_arity:
+                raise ParseError(
+                    make_diagnostic(
+                        "DAX_INVALID_ARITY",
+                        f"{func} requires exactly {expected_arity} argument(s), got {len(fn_args)}",
+                        source=self._source_name,
+                        line=name_tok.line,
+                        column=name_tok.column,
+                    )
+                )
             return SemanticFuncExpr(kind="func_call", func=mapped_func, args=tuple(fn_args))
 
         if func == "CALCULATE":
@@ -634,7 +722,21 @@ class _DaxParser:
                     )
             self._expect("OP", ")")
             if not filters:
-                return base_expr
+                raise UnsupportedSemanticsError(
+                    make_diagnostic(
+                        "DAX_CONTEXT_TRANSITION",
+                        "CALCULATE(expr) without filters triggers context transition, which is outside the safe subset",
+                        source=self._source_name,
+                        line=name_tok.line,
+                        column=name_tok.column,
+                    )
+                )
+            if isinstance(base_expr, FilteredExpr):
+                return FilteredExpr(
+                    kind="filtered",
+                    expr=base_expr.expr,
+                    filters=(*base_expr.filters, *filters),
+                )
             return FilteredExpr(kind="filtered", expr=base_expr, filters=tuple(filters))
 
         raise UnsupportedSemanticsError(

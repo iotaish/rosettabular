@@ -17,6 +17,7 @@ cell address (e.g. ``"Summary!C2"``); nothing is silently mis-translated.
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
@@ -76,6 +77,12 @@ _CRITERION_PREFIXES: tuple[tuple[str, BinaryOp], ...] = (
     (">", "gt"),
     ("=", "eq"),
 )
+
+_STRICT_INT_RE = re.compile(r"^[+-]?[0-9]+$")
+_STRICT_FLOAT_RE = re.compile(
+    r"^[+-]?(?:[0-9]+\.[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$|^[+-]?[0-9]+[eE][+-]?[0-9]+$"
+)
+_WILDCARD_CHARS: frozenset[str] = frozenset({"*", "?", "~"})
 
 ExprT = TypeVar("ExprT")
 
@@ -263,6 +270,41 @@ def _split_top_level(content: str) -> list[str]:
     return parts
 
 
+def _unwrap_bracket(text: str) -> str:
+    stripped = text.strip()
+    if stripped.startswith("[") and stripped.endswith("]"):
+        return stripped[1:-1]
+    return stripped
+
+
+def _parse_number_literal(token: _Token, source_name: str) -> int | float:
+    if "." in token.value or "e" in token.value.lower():
+        fval = float(token.value)
+        if not math.isfinite(fval):
+            raise ParseError(
+                make_diagnostic(
+                    "EXCEL_FORMULA_NON_FINITE_NUMBER",
+                    f"Non-finite floating-point literal: {token.value!r}",
+                    source=source_name,
+                    line=token.line,
+                    column=token.column,
+                )
+            )
+        return fval
+    try:
+        return int(token.value)
+    except ValueError as exc:
+        raise ParseError(
+            make_diagnostic(
+                "EXCEL_FORMULA_INVALID_NUMBER",
+                f"Invalid integer literal: {exc}",
+                source=source_name,
+                line=token.line,
+                column=token.column,
+            )
+        ) from exc
+
+
 def _parse_struct_ref(token: _Token, source_name: str) -> _StructRef:
     """Interpret a STRUCT token body as a safe-subset structured reference."""
 
@@ -289,7 +331,7 @@ def _parse_struct_ref(token: _Token, source_name: str) -> _StructRef:
         item = items[0]
         if item.startswith("@"):
             this_row = True
-            column = item[1:]
+            column = _unwrap_bracket(item[1:])
         elif item.startswith("#"):
             raise unsupported(
                 "EXCEL_FORMULA_UNSUPPORTED_ITEM",
@@ -299,7 +341,7 @@ def _parse_struct_ref(token: _Token, source_name: str) -> _StructRef:
             inner = item[1:-1].strip()
             if inner.startswith("@"):
                 this_row = True
-                column = inner[1:]
+                column = _unwrap_bracket(inner[1:])
             elif inner.startswith("#"):
                 raise unsupported(
                     "EXCEL_FORMULA_UNSUPPORTED_ITEM",
@@ -358,36 +400,79 @@ def _coerce_criterion_operand(text: str, token: _Token, source_name: str) -> Lit
                 column=token.column,
             )
         )
+    if any(ch in _WILDCARD_CHARS for ch in text):
+        raise UnsupportedSemanticsError(
+            make_diagnostic(
+                "EXCEL_FORMULA_UNSUPPORTED_CRITERION",
+                f"Wildcard criterion {text!r} is outside the safe subset",
+                source=source_name,
+                line=token.line,
+                column=token.column,
+            )
+        )
     upper = text.upper()
     if upper == "TRUE":
         return True
     if upper == "FALSE":
         return False
-    try:
-        return int(text)
-    except ValueError:
-        pass
-    try:
-        return float(text)
-    except ValueError:
-        pass
+    if _STRICT_INT_RE.match(text):
+        try:
+            return int(text)
+        except ValueError as exc:
+            raise ParseError(
+                make_diagnostic(
+                    "EXCEL_FORMULA_INVALID_NUMBER",
+                    f"Invalid integer literal in criterion: {exc}",
+                    source=source_name,
+                    line=token.line,
+                    column=token.column,
+                )
+            ) from exc
+    if _STRICT_FLOAT_RE.match(text):
+        fval = float(text)
+        if not math.isfinite(fval):
+            raise ParseError(
+                make_diagnostic(
+                    "EXCEL_FORMULA_NON_FINITE_NUMBER",
+                    f"Non-finite floating-point literal in criterion: {text!r}",
+                    source=source_name,
+                    line=token.line,
+                    column=token.column,
+                )
+            )
+        return fval
     return text
 
 
 def _parse_criterion(token: _Token, source_name: str) -> tuple[BinaryOp, LiteralValue]:
     """Parse a SUMIFS/COUNTIFS criterion token into (operator, operand)."""
     if token.kind == "NUMBER":
-        value: LiteralValue = (
-            float(token.value)
-            if "." in token.value or "e" in token.value.lower()
-            else int(token.value)
-        )
-        return ("eq", value)
+        return ("eq", _parse_number_literal(token, source_name))
     if token.kind == "STRING":
         text = token.value
+        if any(ch in _WILDCARD_CHARS for ch in text):
+            raise UnsupportedSemanticsError(
+                make_diagnostic(
+                    "EXCEL_FORMULA_UNSUPPORTED_CRITERION",
+                    f"Wildcard criterion {text!r} is outside the safe subset",
+                    source=source_name,
+                    line=token.line,
+                    column=token.column,
+                )
+            )
         for prefix, op in _CRITERION_PREFIXES:
             if text.startswith(prefix):
                 return (op, _coerce_criterion_operand(text[len(prefix) :], token, source_name))
+        if text == "":
+            raise UnsupportedSemanticsError(
+                make_diagnostic(
+                    "EXCEL_FORMULA_UNSUPPORTED_CRITERION",
+                    "Empty criteria string is outside the safe subset",
+                    source=source_name,
+                    line=token.line,
+                    column=token.column,
+                )
+            )
         return ("eq", text)
     if token.kind == "IDENT" and token.value.upper() in {"TRUE", "FALSE"}:
         return ("eq", token.value.upper() == "TRUE")
@@ -550,9 +635,7 @@ class _BaseFormulaParser(Generic[ExprT]):
 
     def _parse_number(self, tok: _Token) -> ExprT:
         self._advance()
-        if "." in tok.value or "e" in tok.value.lower():
-            return self._literal(float(tok.value))
-        return self._literal(int(tok.value))
+        return self._literal(_parse_number_literal(tok, self._source_name))
 
 
 class _AggregateFormulaParser(_BaseFormulaParser[SemanticExpr]):
@@ -645,9 +728,11 @@ class _AggregateFormulaParser(_BaseFormulaParser[SemanticExpr]):
             return AggExpr(kind="agg", func=_SIMPLE_AGGS[func], column=col_expr)
 
         if func == "SUMIFS":
+            sum_tok = self._peek()
             sum_col = self._expect_column_arg(func, name_tok)
+            expected_table = self._check_same_table(sum_col, None, sum_tok, func)
             self._expect("OP", ",")
-            filters = self._parse_criteria_pairs(func, name_tok)
+            filters = self._parse_criteria_pairs(func, name_tok, expected_table=expected_table)
             self._expect("OP", ")")
             return FilteredExpr(
                 kind="filtered",
@@ -656,7 +741,7 @@ class _AggregateFormulaParser(_BaseFormulaParser[SemanticExpr]):
             )
 
         if func == "COUNTIFS":
-            filters = self._parse_criteria_pairs(func, name_tok)
+            filters = self._parse_criteria_pairs(func, name_tok, expected_table=None)
             self._expect("OP", ")")
             return FilteredExpr(
                 kind="filtered",
@@ -680,8 +765,40 @@ class _AggregateFormulaParser(_BaseFormulaParser[SemanticExpr]):
             name_tok,
         )
 
-    def _parse_criteria_pairs(self, func: str, func_tok: _Token) -> list[SemanticExpr]:
+    def _check_same_table(
+        self,
+        col: ColumnExpr,
+        expected_table: str | None,
+        tok: _Token,
+        func: str,
+    ) -> str | None:
+        if self._table_name is not None:
+            if col.table is not None:
+                raise self._unsupported(
+                    "EXCEL_FORMULA_CROSS_TABLE_FILTER",
+                    f"{func}(...) references table '{col.table}' instead of owning table "
+                    f"'{self._table_name}'; cross-table filters are outside the safe subset",
+                    tok,
+                )
+            return self._table_name
+        if expected_table is not None and col.table != expected_table:
+            raise self._unsupported(
+                "EXCEL_FORMULA_CROSS_TABLE_FILTER",
+                f"{func}(...) cannot combine columns from different tables "
+                f"('{expected_table}' and '{col.table}')",
+                tok,
+            )
+        return col.table
+
+    def _parse_criteria_pairs(
+        self,
+        func: str,
+        func_tok: _Token,
+        *,
+        expected_table: str | None = None,
+    ) -> list[SemanticExpr]:
         filters: list[SemanticExpr] = []
+        current_table = expected_table
         while True:
             range_tok = self._peek()
             if range_tok.kind != "STRUCT":
@@ -694,10 +811,24 @@ class _AggregateFormulaParser(_BaseFormulaParser[SemanticExpr]):
             criteria_col = self._normalize_column(
                 _parse_struct_ref(range_tok, self._source_name), range_tok
             )
+            current_table = self._check_same_table(criteria_col, current_table, range_tok, func)
             self._expect("OP", ",")
-            crit_tok = self._peek()
-            op, operand = _parse_criterion(crit_tok, self._source_name)
-            self._advance()
+            if self._peek().kind == "OP" and self._peek().value == "-":
+                minus_tok = self._advance()
+                num_tok = self._peek()
+                if num_tok.kind != "NUMBER":
+                    raise self._unsupported(
+                        "EXCEL_FORMULA_UNSUPPORTED_CRITERION",
+                        f"Unsupported criteria value after '-': {num_tok.value!r}",
+                        minus_tok,
+                    )
+                self._advance()
+                op: BinaryOp = "eq"
+                operand: LiteralValue = -_parse_number_literal(num_tok, self._source_name)
+            else:
+                crit_tok = self._peek()
+                op, operand = _parse_criterion(crit_tok, self._source_name)
+                self._advance()
             filters.append(
                 SemanticBinaryExpr(
                     kind="binary",

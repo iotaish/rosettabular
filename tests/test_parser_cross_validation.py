@@ -330,6 +330,19 @@ M_LET_CASES: list[tuple[str, str]] = [
         '    Added = Table.AddColumn(Source, "y", each Date.Year([released]) + Text.Upper([region]))\n'
         "in\n    Added",
     ),
+    (
+        "transform_types_culture",
+        'let\n    Source = Parquet.Document(File.Contents("data/x.parquet")),\n'
+        '    Typed = Table.TransformColumnTypes(Source, {{"amount", type number}}, "en-US")\n'
+        "in\n    Typed",
+    ),
+    (
+        "not_precedence_and_sci_float",
+        'let\n    Source = Parquet.Document(File.Contents("data/x.parquet")),\n'
+        "    Filtered = Table.SelectRows(Source, each (not [flag] = null) and ([amount] > 1e-05)),\n"
+        '    Filled = Table.ReplaceValue(Filtered, null, -1, Replacer.ReplaceValue, {"amount"})\n'
+        "in\n    Filled",
+    ),
 ]
 
 

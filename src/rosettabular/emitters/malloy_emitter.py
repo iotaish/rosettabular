@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 import shutil
 import subprocess
@@ -46,15 +47,117 @@ _MALLOY_OP_EMIT: dict[BinaryOp, str] = {
 
 _SIMPLE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
+_MALLOY_RESERVED_KEYWORDS: frozenset[str] = frozenset(
+    {
+        "accept",
+        "aggregate",
+        "all",
+        "and",
+        "as",
+        "asc",
+        "avg",
+        "boolean",
+        "by",
+        "calculate",
+        "case",
+        "concat",
+        "connection",
+        "count",
+        "date",
+        "day",
+        "declare",
+        "desc",
+        "dimension",
+        "duckdb",
+        "else",
+        "end",
+        "except",
+        "extend",
+        "false",
+        "for",
+        "from",
+        "group_by",
+        "has",
+        "having",
+        "hour",
+        "ignore",
+        "import",
+        "in",
+        "include",
+        "index",
+        "is",
+        "join_cross",
+        "join_many",
+        "join_one",
+        "like",
+        "limit",
+        "lower",
+        "max",
+        "measure",
+        "min",
+        "minute",
+        "month",
+        "nest",
+        "not",
+        "now",
+        "null",
+        "number",
+        "on",
+        "or",
+        "order",
+        "pick",
+        "primary_key",
+        "project",
+        "quarter",
+        "query",
+        "refine",
+        "rename",
+        "run",
+        "second",
+        "select",
+        "source",
+        "sql",
+        "string",
+        "sum",
+        "then",
+        "timestamp",
+        "timezone",
+        "to",
+        "top",
+        "trim",
+        "true",
+        "upper",
+        "view",
+        "week",
+        "when",
+        "where",
+        "with",
+        "year",
+    }
+)
+
 
 def _quote_ident(name: str) -> str:
-    if _SIMPLE_IDENT_RE.match(name):
+    if "`" in name:
+        raise EmitError(
+            make_diagnostic(
+                "MALLOY_INVALID_IDENT",
+                f"Malloy identifier cannot contain backticks: {name!r}",
+            )
+        )
+    if _SIMPLE_IDENT_RE.match(name) and name.lower() not in _MALLOY_RESERVED_KEYWORDS:
         return name
     return f"`{name}`"
 
 
 def _escape_single(value: str) -> str:
-    return value.replace("\\", "\\\\").replace("'", "\\'")
+    return (
+        value.replace("\\", "\\\\")
+        .replace("'", "\\'")
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\t", "\\t")
+    )
 
 
 def _format_column(col: ColumnExpr) -> str:
@@ -75,6 +178,13 @@ def _emit_expr(expr: SemanticExpr) -> str:
         if isinstance(val, bool):
             return "true" if val else "false"
         if isinstance(val, (int, float)):
+            if isinstance(val, float) and not math.isfinite(val):
+                raise EmitError(
+                    make_diagnostic(
+                        "MALLOY_NON_FINITE_FLOAT",
+                        f"Non-finite float literal is not supported in Malloy: {val!r}",
+                    )
+                )
             return repr(val)
         return f"'{_escape_single(val)}'"
     if isinstance(expr, AggExpr):
@@ -103,44 +213,50 @@ def _emit_expr(expr: SemanticExpr) -> str:
         alt = _emit_expr(expr.alternate) if expr.alternate is not None else "null"
         den = _emit_expr(expr.denominator)
         num = _emit_expr(expr.numerator)
-        return f"pick {alt} when {den} = 0 else {num} / {den}"
+        return f"(pick {alt} when ({den} = 0 or {den} is null) else ({num} / {den}))"
     if isinstance(expr, SemanticIfExpr):
         return (
-            f"pick {_emit_expr(expr.then_expr)} "
+            f"(pick {_emit_expr(expr.then_expr)} "
             f"when {_emit_expr(expr.condition)} "
-            f"else {_emit_expr(expr.else_expr)}"
+            f"else {_emit_expr(expr.else_expr)})"
         )
     if isinstance(expr, FilteredExpr):
-        filter_parts = [_emit_expr(f) for f in expr.filters]
-        if (
-            isinstance(expr.expr, AggExpr)
-            and expr.expr.func == "count"
-            and expr.expr.column is not None
-        ):
-            all_filters = [f"{_format_column(expr.expr.column)} is not null", *filter_parts]
+        filters_stack: list[tuple[SemanticExpr, ...]] = []
+        cur: SemanticExpr = expr
+        while isinstance(cur, FilteredExpr):
+            if not cur.filters:
+                raise EmitError(
+                    make_diagnostic(
+                        "MALLOY_EMIT_EMPTY_FILTERS",
+                        "FilteredExpr must contain at least one filter",
+                    )
+                )
+            filters_stack.append(cur.filters)
+            cur = cur.expr
+        flat_filters: list[SemanticExpr] = []
+        for flts in reversed(filters_stack):
+            flat_filters.extend(flts)
+        filter_parts = [_emit_expr(f) for f in flat_filters]
+        if isinstance(cur, AggExpr) and cur.func == "count" and cur.column is not None:
+            all_filters = [f"{_format_column(cur.column)} is not null", *filter_parts]
             return f"count() {{ where: {', '.join(all_filters)} }}"
-        base = _emit_expr(expr.expr)
-        if isinstance(
-            expr.expr,
-            (
-                DivideExpr,
-                SemanticIfExpr,
-                SwitchExpr,
-                SemanticBinaryExpr,
-                SemanticUnaryExpr,
-                SemanticIsNullExpr,
-            ),
-        ):
-            base = f"({base})"
+        base = _emit_expr(cur)
         return f"{base} {{ where: {', '.join(filter_parts)} }}"
     if isinstance(expr, SemanticIsNullExpr):
         op = "is not null" if expr.negated else "is null"
         return f"({_emit_expr(expr.expr)} {op})"
     if isinstance(expr, SwitchExpr):
+        if not expr.cases:
+            raise EmitError(
+                make_diagnostic(
+                    "MALLOY_EMIT_EMPTY_SWITCH",
+                    "SwitchExpr must contain at least one case",
+                )
+            )
         clauses = " ".join(
             f"pick {_emit_expr(c.result)} when {_emit_expr(c.condition)}" for c in expr.cases
         )
-        return f"{clauses} else {_emit_expr(expr.default)}"
+        return f"({clauses} else {_emit_expr(expr.default)})"
     if isinstance(expr, SemanticFuncExpr):
         args_str = ", ".join(_emit_expr(a) for a in expr.args)
         return f"{expr.func}({args_str})"
@@ -185,6 +301,43 @@ def _topo_sort_tables(
 
 def emit_malloy(semantic_ir: SemanticIR) -> str:
     """Emit canonical SemanticIR as a valid Malloy model using DuckDB tables."""
+    table_names: set[str] = set()
+    for table in semantic_ir.tables:
+        if table.name in table_names:
+            raise EmitError(
+                make_diagnostic(
+                    "MALLOY_DUPLICATE_TABLE",
+                    f"Duplicate table name '{table.name}' in SemanticIR",
+                )
+            )
+        table_names.add(table.name)
+
+    seen_joins: set[tuple[str, str]] = set()
+    for rel in semantic_ir.relationships:
+        if rel.from_table not in table_names:
+            raise EmitError(
+                make_diagnostic(
+                    "MALLOY_DANGLING_RELATIONSHIP",
+                    f"Relationship references unknown from_table '{rel.from_table}'",
+                )
+            )
+        if rel.to_table not in table_names:
+            raise EmitError(
+                make_diagnostic(
+                    "MALLOY_DANGLING_RELATIONSHIP",
+                    f"Relationship references unknown to_table '{rel.to_table}'",
+                )
+            )
+        pair = (rel.from_table, rel.to_table)
+        if pair in seen_joins:
+            raise EmitError(
+                make_diagnostic(
+                    "MALLOY_DUPLICATE_JOIN",
+                    f"Duplicate join_one target '{rel.to_table}' from table '{rel.from_table}'",
+                )
+            )
+        seen_joins.add(pair)
+
     ordered = _topo_sort_tables(semantic_ir.tables, semantic_ir.relationships)
     rels_by_from: dict[str, list[RelationshipIR]] = {}
     for rel in semantic_ir.relationships:
@@ -245,9 +398,20 @@ def compile_malloy(
     cmd_base = _malloy_cli_command()
     if workdir is not None:
         workdir.mkdir(parents=True, exist_ok=True)
-        model_path = workdir / "model.malloy"
-        model_path.write_text(malloy_source, encoding="utf-8")
-        return _run_malloy_compile(cmd_base, model_path, query)
+        with tempfile.NamedTemporaryFile(
+            dir=workdir,
+            prefix=".rosettabular_tmp_",
+            suffix=".malloy",
+            mode="w",
+            encoding="utf-8",
+            delete=False,
+        ) as tmp:
+            tmp.write(malloy_source)
+            model_path = Path(tmp.name)
+        try:
+            return _run_malloy_compile(cmd_base, model_path, query)
+        finally:
+            model_path.unlink(missing_ok=True)
 
     with tempfile.TemporaryDirectory() as td:
         model_path = Path(td) / "model.malloy"
@@ -259,13 +423,25 @@ def _run_malloy_compile(cmd_base: list[str], model_path: Path, query: str | None
     cmd = [*cmd_base, "compile", str(model_path)]
     if query is not None:
         cmd.append(query)
-    proc = subprocess.run(
-        cmd,
-        cwd=str(model_path.parent),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(model_path.parent),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        raise EmitError(
+            make_diagnostic(
+                "MALLOY_CLI_NOT_FOUND",
+                f"Failed to execute malloy-cli ({cmd[0]}): {exc}",
+                source=str(model_path),
+                line=1,
+                column=1,
+                hint="Install @malloydata/cli (malloy-cli) or ensure npx is on PATH",
+            )
+        ) from exc
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout).strip()
         line_match = re.search(r"line\s+(\d+):", detail)
