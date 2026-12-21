@@ -48,3 +48,46 @@ jobs:
 
       - name: Run pytest
         run: uv run pytest -v
+
+      - name: Build sdist and wheel
+        run: uv build
+
+      - name: Verify wheel metadata and clean install smoke test
+        run: |
+          set -euo pipefail
+          uv run python -c '
+          import tomllib, zipfile
+          from pathlib import Path
+          ver = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+          dist = Path("dist")
+          wheels = sorted(dist.glob("rosettabular-*.whl"))
+          sdists = sorted(dist.glob("rosettabular-*.tar.gz"))
+          assert len(wheels) == 1, f"Expected 1 wheel, found {wheels}"
+          assert len(sdists) == 1, f"Expected 1 sdist, found {sdists}"
+          wheel = wheels[0]
+          with zipfile.ZipFile(wheel) as zf:
+              names = zf.namelist()
+              assert "rosettabular/py.typed" in names, "Missing rosettabular/py.typed in wheel"
+              license_entries = [n for n in names if n.endswith(".dist-info/licenses/LICENSE")]
+              assert license_entries, f"Missing LICENSE in wheel dist-info: {names}"
+              meta_entries = [n for n in names if n.endswith(".dist-info/METADATA")]
+              assert len(meta_entries) == 1, f"Expected 1 METADATA, found {meta_entries}"
+              metadata = zf.read(meta_entries[0]).decode("utf-8")
+              assert f"Version: {ver}" in metadata.splitlines(), f"Version: {ver} missing in METADATA"
+              assert "Description-Content-Type: text/markdown" in metadata.splitlines(), "Missing markdown Description-Content-Type"
+              assert "License-Expression: MIT" in metadata.splitlines(), "Missing License-Expression: MIT"
+              assert not any(line.startswith("License ::") for line in metadata.splitlines()), "Unexpected License :: classifier"
+          print(f"Metadata verified for {wheel.name} and {sdists[0].name}")
+          '
+          WHEEL=$(echo dist/rosettabular-*.whl)
+          VER=$(uv run python -c 'import tomllib; from pathlib import Path; print(tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"])')
+          ACTUAL_VER=$(uv run --isolated --no-project --python 3.12 --with "$WHEEL" rosettabular --version)
+          test "$ACTUAL_VER" = "rosettabular $VER" || { echo "Expected 'rosettabular $VER', got '$ACTUAL_VER'"; exit 1; }
+          uv run --isolated --no-project --python 3.12 --with "$WHEEL" python -c "import rosettabular, pathlib; p = pathlib.Path(rosettabular.__file__).resolve(); assert 'site-packages' in p.parts, p"
+          uv run --isolated --no-project --python 3.12 --with "$WHEEL" rosettabular transpile --from m --to polars --input tests/fixtures/etl_pipeline.m > /dev/null
+          uv run --isolated --no-project --python 3.12 --with "$WHEEL" rosettabular transpile --from tmdl --to malloy --input tests/fixtures/semantic_model.tmdl > /dev/null
+          TMPDIR=$(mktemp -d)
+          trap 'rm -rf "$TMPDIR"' EXIT
+          uv run --isolated --no-project --python 3.12 --with "$WHEEL" rosettabular excel-to-parquet tests/fixtures/sales.xlsx "$TMPDIR/sales.parquet"
+          test -s "$TMPDIR/sales.parquet"
+          echo "Clean install smoke test passed"
