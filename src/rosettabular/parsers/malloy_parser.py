@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
@@ -42,7 +43,17 @@ _DATA_TYPE_MAP: dict[str, DataType] = {
     "date": "date",
     "datetime": "datetime",
 }
-_COL_COMMENT_RE = re.compile(r"^\s*--\s*@column\s+([^:]+):\s*(\S+)\s*$")
+_COL_DIRECTIVE_RE = re.compile(r"^\s*--\s*@column(?:\s|$|:)")
+_COL_COMMENT_RE = re.compile(r"^\s*--\s*@column\s+(.+):\s*(\S+)\s*$")
+_CLAUSE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\s*:")
+_PLAIN_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_STRING_ESCAPE_MAP: dict[str, str] = {
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    "'": "'",
+    "\\": "\\",
+}
 
 _MALLOY_KEYWORDS = frozenset(
     {
@@ -117,7 +128,8 @@ def _tokenize_expr(
             while i < n:
                 c = source[i]
                 if c == "\\" and i + 1 < n:
-                    chars.append(source[i + 1])
+                    nxt = source[i + 1]
+                    chars.append(_STRING_ESCAPE_MAP.get(nxt, nxt))
                     i += 2
                     col += 2
                     continue
@@ -178,6 +190,15 @@ def _tokenize_expr(
                 while i < n and source[i].isdigit():
                     i += 1
                     col += 1
+            if i < n and source[i] in "eE":
+                j = i + 1
+                if j < n and source[j] in "+-":
+                    j += 1
+                if j < n and source[j].isdigit():
+                    while j < n and source[j].isdigit():
+                        j += 1
+                    col += j - i
+                    i = j
             tokens.append(_Token("NUMBER", source[start:i], sln, scl))
             continue
         if ch.isalpha() or ch == "_":
@@ -219,6 +240,30 @@ def _tokenize_expr(
     return tokens
 
 
+def _is_den_eq_zero(expr: SemanticExpr, den: SemanticExpr) -> bool:
+    return (
+        isinstance(expr, SemanticBinaryExpr)
+        and expr.op == "eq"
+        and expr.left == den
+        and isinstance(expr.right, SemanticLiteralExpr)
+        and type(expr.right.value) is int
+        and expr.right.value == 0
+    )
+
+
+def _match_divide_zero_cond(cond: SemanticExpr, den: SemanticExpr) -> bool:
+    if _is_den_eq_zero(cond, den):
+        return True
+    return (
+        isinstance(cond, SemanticBinaryExpr)
+        and cond.op == "or"
+        and _is_den_eq_zero(cond.left, den)
+        and isinstance(cond.right, SemanticIsNullExpr)
+        and not cond.right.negated
+        and cond.right.expr == den
+    )
+
+
 class _MalloyExprParser:
     def __init__(
         self,
@@ -226,11 +271,13 @@ class _MalloyExprParser:
         *,
         source_name: str,
         known_measures: AbstractSet[str],
+        table_name: str | None = None,
     ) -> None:
         self._tokens = tokens
         self._pos = 0
         self._source_name = source_name
         self._known_measures = known_measures
+        self._table_name = table_name
 
     def _peek(self, offset: int = 0) -> _Token:
         idx = self._pos + offset
@@ -267,7 +314,7 @@ class _MalloyExprParser:
         return False
 
     def parse(self) -> SemanticExpr:
-        expr = self._parse_filtered()
+        expr = self._parse_pick_or_expr()
         if self._peek().kind != "EOF":
             tok = self._peek()
             raise ParseError(
@@ -281,59 +328,49 @@ class _MalloyExprParser:
             )
         return expr
 
-    def _parse_filtered(self) -> SemanticExpr:
-        expr = self._parse_pick_or_expr()
-        if self._match("OP", "{"):
-            self._expect("KEYWORD", "where")
-            self._expect("OP", ":")
-            conds: list[SemanticExpr] = [self._parse_or()]
-            while self._match("OP", ","):
-                conds.append(self._parse_or())
-            self._expect("OP", "}")
-
-            # Symmetric decode of non-null count(): count() { where: col is not null [, ...] }
-            # (also accepts legacy `col != null`).
-            if (
-                isinstance(expr, AggExpr)
-                and expr.func == "count"
-                and expr.column is None
-                and isinstance(conds[0], SemanticIsNullExpr)
-                and conds[0].negated
-                and isinstance(conds[0].expr, ColumnExpr)
-            ):
-                base = AggExpr(kind="agg", func="count", column=conds[0].expr)
-                remaining = conds[1:]
-                if not remaining:
-                    return base
-                return FilteredExpr(kind="filtered", expr=base, filters=tuple(remaining))
-            return FilteredExpr(kind="filtered", expr=expr, filters=tuple(conds))
-        return expr
+    def _apply_where(self, expr: SemanticExpr, conds: list[SemanticExpr]) -> SemanticExpr:
+        # Symmetric decode of non-null count(): count() { where: col is not null [, ...] }
+        # (also accepts legacy `col != null`), restricted to same-table columns.
+        if (
+            isinstance(expr, AggExpr)
+            and expr.func == "count"
+            and expr.column is None
+            and isinstance(conds[0], SemanticIsNullExpr)
+            and conds[0].negated
+            and isinstance(conds[0].expr, ColumnExpr)
+            and conds[0].expr.table is None
+        ):
+            base = AggExpr(kind="agg", func="count", column=conds[0].expr)
+            remaining = conds[1:]
+            if not remaining:
+                return base
+            return FilteredExpr(kind="filtered", expr=base, filters=tuple(remaining))
+        if isinstance(expr, FilteredExpr):
+            return FilteredExpr(kind="filtered", expr=expr.expr, filters=(*expr.filters, *conds))
+        return FilteredExpr(kind="filtered", expr=expr, filters=tuple(conds))
 
     def _parse_pick_or_expr(self) -> SemanticExpr:
         if self._match("KEYWORD", "pick"):
             cases: list[SwitchCase] = []
             while True:
-                then_expr = self._parse_or()
+                then_expr = self._parse_pick_or_expr()
                 self._expect("KEYWORD", "when")
                 cond = self._parse_or()
                 cases.append(SwitchCase(condition=cond, result=then_expr))
                 if not self._match("KEYWORD", "pick"):
                     break
             self._expect("KEYWORD", "else")
-            else_expr = self._parse_or()
+            else_expr = self._parse_pick_or_expr()
             if len(cases) >= 2:
                 return SwitchExpr(kind="switch", cases=tuple(cases), default=else_expr)
             only = cases[0]
-            # Recover DivideExpr emitted as: pick <alt_or_null> when <denom> = 0 else <num> / <denom>
+            # Recover DivideExpr emitted as:
+            #   pick <alt_or_null> when (<denom> = 0 or <denom> is null) else (<num> / <denom>)
+            # as well as legacy `when <denom> = 0`.
             if (
-                isinstance(only.condition, SemanticBinaryExpr)
-                and only.condition.op == "eq"
-                and isinstance(only.condition.right, SemanticLiteralExpr)
-                and type(only.condition.right.value) is int
-                and only.condition.right.value == 0
-                and isinstance(else_expr, SemanticBinaryExpr)
+                isinstance(else_expr, SemanticBinaryExpr)
                 and else_expr.op == "div"
-                and else_expr.right == only.condition.left
+                and _match_divide_zero_cond(only.condition, else_expr.right)
             ):
                 alt: SemanticExpr | None = None
                 if not (isinstance(only.result, SemanticLiteralExpr) and only.result.value is None):
@@ -428,7 +465,19 @@ class _MalloyExprParser:
     def _parse_unary(self) -> SemanticExpr:
         if self._match("OP", "-"):
             return SemanticUnaryExpr(kind="unary", op="neg", operand=self._parse_unary())
-        return self._parse_primary()
+        return self._parse_postfix()
+
+    def _parse_postfix(self) -> SemanticExpr:
+        expr = self._parse_primary()
+        while self._match("OP", "{"):
+            self._expect("KEYWORD", "where")
+            self._expect("OP", ":")
+            conds: list[SemanticExpr] = [self._parse_or()]
+            while self._match("OP", ","):
+                conds.append(self._parse_or())
+            self._expect("OP", "}")
+            expr = self._apply_where(expr, conds)
+        return expr
 
     def _parse_name(self) -> str:
         tok = self._peek()
@@ -448,14 +497,37 @@ class _MalloyExprParser:
         tok = self._peek()
         if tok.kind == "OP" and tok.value == "(":
             self._advance()
-            expr = self._parse_filtered()
+            expr = self._parse_pick_or_expr()
             self._expect("OP", ")")
             return expr
         if tok.kind == "NUMBER":
             self._advance()
-            if "." in tok.value:
-                return SemanticLiteralExpr(kind="literal", value=float(tok.value))
-            return SemanticLiteralExpr(kind="literal", value=int(tok.value))
+            if "." in tok.value or "e" in tok.value or "E" in tok.value:
+                fval = float(tok.value)
+                if not math.isfinite(fval):
+                    raise ParseError(
+                        make_diagnostic(
+                            "MALLOY_NON_FINITE_NUMBER",
+                            f"Non-finite floating-point literal: {tok.value!r}",
+                            source=self._source_name,
+                            line=tok.line,
+                            column=tok.column,
+                        )
+                    )
+                return SemanticLiteralExpr(kind="literal", value=fval)
+            try:
+                ival = int(tok.value)
+            except ValueError as exc:
+                raise ParseError(
+                    make_diagnostic(
+                        "MALLOY_INVALID_NUMBER",
+                        f"Invalid integer literal: {exc}",
+                        source=self._source_name,
+                        line=tok.line,
+                        column=tok.column,
+                    )
+                ) from exc
+            return SemanticLiteralExpr(kind="literal", value=ival)
         if tok.kind == "STRING":
             self._advance()
             return SemanticLiteralExpr(kind="literal", value=tok.value)
@@ -503,10 +575,30 @@ class _MalloyExprParser:
                 return AggExpr(kind="agg", func="count", column=None)
             col = self._parse_column_ref(func_tok)
             self._expect("OP", ")")
+            if col.table is not None and col.table != self._table_name:
+                raise UnsupportedSemanticsError(
+                    make_diagnostic(
+                        "MALLOY_CROSS_TABLE_AGG",
+                        f"Cross-table aggregation count({col.table}.{col.column}) is outside the safe subset",
+                        source=self._source_name,
+                        line=func_tok.line,
+                        column=func_tok.column,
+                    )
+                )
             return AggExpr(kind="agg", func="distinct_count", column=col)
         if func in agg_map:
             col = self._parse_column_ref(func_tok)
             self._expect("OP", ")")
+            if col.table is not None and col.table != self._table_name:
+                raise UnsupportedSemanticsError(
+                    make_diagnostic(
+                        "MALLOY_CROSS_TABLE_AGG",
+                        f"Cross-table aggregation {func}({col.table}.{col.column}) is outside the safe subset",
+                        source=self._source_name,
+                        line=func_tok.line,
+                        column=func_tok.column,
+                    )
+                )
             return AggExpr(kind="agg", func=agg_map[func], column=col)
         scalar_map: dict[str, SemanticFuncName] = {
             "upper": "upper",
@@ -518,11 +610,35 @@ class _MalloyExprParser:
             "day": "day",
         }
         if func in scalar_map:
-            args: list[SemanticExpr] = [self._parse_pick_or_expr()]
-            while self._match("OP", ","):
+            args: list[SemanticExpr] = []
+            if not (self._peek().kind == "OP" and self._peek().value == ")"):
                 args.append(self._parse_pick_or_expr())
+                while self._match("OP", ","):
+                    args.append(self._parse_pick_or_expr())
             self._expect("OP", ")")
-            return SemanticFuncExpr(kind="func_call", func=scalar_map[func], args=tuple(args))
+            mapped = scalar_map[func]
+            if mapped == "concat":
+                if len(args) < 2:
+                    raise ParseError(
+                        make_diagnostic(
+                            "MALLOY_INVALID_ARITY",
+                            f"{func}() requires at least 2 arguments, got {len(args)}",
+                            source=self._source_name,
+                            line=func_tok.line,
+                            column=func_tok.column,
+                        )
+                    )
+            elif len(args) != 1:
+                raise ParseError(
+                    make_diagnostic(
+                        "MALLOY_INVALID_ARITY",
+                        f"{func}() requires exactly 1 argument, got {len(args)}",
+                        source=self._source_name,
+                        line=func_tok.line,
+                        column=func_tok.column,
+                    )
+                )
+            return SemanticFuncExpr(kind="func_call", func=mapped, args=tuple(args))
         raise UnsupportedSemanticsError(
             make_diagnostic(
                 "MALLOY_UNSUPPORTED_FUNCTION",
@@ -559,6 +675,63 @@ def _unquote_name(raw: str) -> str:
     return text
 
 
+def _is_valid_ident_token(raw: str) -> bool:
+    text = raw.strip()
+    if len(text) >= 2 and text[0] == "`" and text[-1] == "`":
+        return len(text) > 2 and "`" not in text[1:-1]
+    return bool(_PLAIN_IDENT_RE.match(text))
+
+
+def _unescape_single(raw: str) -> str:
+    chars: list[str] = []
+    i = 0
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = raw[i + 1]
+            chars.append(_STRING_ESCAPE_MAP.get(nxt, nxt))
+            i += 2
+            continue
+        chars.append(ch)
+        i += 1
+    return "".join(chars)
+
+
+def _strip_line_comment(line: str) -> str:
+    in_sq = False
+    in_bt = False
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if in_sq:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "'":
+                in_sq = False
+            i += 1
+            continue
+        if in_bt:
+            if ch == "`":
+                in_bt = False
+            i += 1
+            continue
+        if ch == "'":
+            in_sq = True
+            i += 1
+            continue
+        if ch == "`":
+            in_bt = True
+            i += 1
+            continue
+        if ch == "-" and i + 1 < n and line[i + 1] == "-":
+            return line[:i]
+        i += 1
+    return line
+
+
 def _split_top_level_is(line: str) -> tuple[str, str, int] | None:
     """Split ``<name> is <expr>`` respecting backtick identifiers."""
     in_bt = False
@@ -571,7 +744,10 @@ def _split_top_level_is(line: str) -> tuple[str, str, int] | None:
             i += 1
             continue
         if not in_bt and line[i : i + 4] == " is ":
-            name = _unquote_name(line[:i])
+            raw_name = line[:i]
+            if not _is_valid_ident_token(raw_name):
+                return None
+            name = _unquote_name(raw_name)
             rhs_raw = line[i + 4 :]
             leading_ws = len(rhs_raw) - len(rhs_raw.lstrip())
             return (name, rhs_raw.strip(), i + 4 + leading_ws)
@@ -606,6 +782,7 @@ def parse_malloy(source: str, *, source_name: str = "<malloy>") -> SemanticIR:
     lines = source.splitlines()
     pending_cols: list[ColumnIR] = []
     raw_sources: list[_RawMalloySource] = []
+    seen_sources: set[str] = set()
 
     i = 0
     n = len(lines)
@@ -615,8 +792,18 @@ def parse_malloy(source: str, *, source_name: str = "<malloy>") -> SemanticIR:
         if not stripped:
             i += 1
             continue
-        col_match = _COL_COMMENT_RE.match(line)
-        if col_match is not None:
+        if _COL_DIRECTIVE_RE.match(line) is not None:
+            col_match = _COL_COMMENT_RE.match(line)
+            if col_match is None or not col_match.group(1).strip():
+                raise ParseError(
+                    make_diagnostic(
+                        "MALLOY_INVALID_COLUMN_ANNOTATION",
+                        f"Malformed @column annotation: '{stripped}'",
+                        source=source_name,
+                        line=i + 1,
+                        column=1,
+                    )
+                )
             col_name = col_match.group(1).strip()
             col_type = col_match.group(2).strip()
             if col_type not in _DATA_TYPE_MAP:
@@ -636,7 +823,8 @@ def parse_malloy(source: str, *, source_name: str = "<malloy>") -> SemanticIR:
             i += 1
             continue
 
-        src_match = _SOURCE_RE.match(stripped)
+        stripped_no_comment = _strip_line_comment(stripped).strip()
+        src_match = _SOURCE_RE.match(stripped_no_comment)
         if src_match is None:
             raise UnsupportedSemanticsError(
                 make_diagnostic(
@@ -647,8 +835,20 @@ def parse_malloy(source: str, *, source_name: str = "<malloy>") -> SemanticIR:
                     column=1,
                 )
             )
+        src_start_line = i + 1
         src_name = _unquote_name(src_match.group(1))
-        src_path = src_match.group(2).replace("\\'", "'").replace("\\\\", "\\")
+        if src_name in seen_sources:
+            raise ParseError(
+                make_diagnostic(
+                    "MALLOY_DUPLICATE_SOURCE",
+                    f"Duplicate source declaration '{src_name}'",
+                    source=source_name,
+                    line=src_start_line,
+                    column=1,
+                )
+            )
+        seen_sources.add(src_name)
+        src_path = _unescape_single(src_match.group(2))
         has_extend = src_match.group(3) is not None
         raw_src = _RawMalloySource(name=src_name, source_path=src_path, columns=pending_cols)
         pending_cols = []
@@ -656,34 +856,37 @@ def parse_malloy(source: str, *, source_name: str = "<malloy>") -> SemanticIR:
 
         if has_extend:
             section: str | None = None
+            closed = False
             while i < n:
                 eline = lines[i]
-                estripped = eline.strip()
-                if not estripped or estripped.startswith("--"):
+                estripped_raw = eline.strip()
+                if not estripped_raw or estripped_raw.startswith("--"):
+                    i += 1
+                    continue
+                estripped = _strip_line_comment(estripped_raw).strip()
+                if not estripped:
                     i += 1
                     continue
                 if estripped == "}":
+                    closed = True
                     i += 1
                     break
                 if estripped.startswith("primary_key:"):
-                    raw_src.primary_key = _unquote_name(estripped.split(":", 1)[1])
+                    pk_raw = estripped.split(":", 1)[1].strip()
+                    if not pk_raw or not _is_valid_ident_token(pk_raw):
+                        raise ParseError(
+                            make_diagnostic(
+                                "MALLOY_INVALID_PRIMARY_KEY",
+                                f"Invalid primary_key declaration: '{estripped}'",
+                                source=source_name,
+                                line=i + 1,
+                                column=1,
+                            )
+                        )
+                    raw_src.primary_key = _unquote_name(pk_raw)
                     section = None
                     i += 1
                     continue
-                if (
-                    estripped.startswith("join_many:")
-                    or estripped.startswith("join_cross:")
-                    or estripped.startswith("nest:")
-                ):
-                    raise UnsupportedSemanticsError(
-                        make_diagnostic(
-                            "MALLOY_UNSUPPORTED_CLAUSE",
-                            f"Unsupported Malloy clause: '{estripped}'",
-                            source=source_name,
-                            line=i + 1,
-                            column=1,
-                        )
-                    )
                 if estripped.startswith("join_one:"):
                     on_m = _JOIN_ON_RE.match(estripped)
                     if on_m is not None:
@@ -768,6 +971,16 @@ def parse_malloy(source: str, *, source_name: str = "<malloy>") -> SemanticIR:
                         raw_src.measures.append((m_name, m_expr, i + 1, eline.find(rest) + m_off))
                     i += 1
                     continue
+                if _CLAUSE_RE.match(estripped) is not None:
+                    raise UnsupportedSemanticsError(
+                        make_diagnostic(
+                            "MALLOY_UNSUPPORTED_CLAUSE",
+                            f"Unsupported Malloy clause: '{estripped}'",
+                            source=source_name,
+                            line=i + 1,
+                            column=1,
+                        )
+                    )
                 if section in {"dimension", "measure"}:
                     split = _split_top_level_is(estripped)
                     if split is None:
@@ -797,6 +1010,16 @@ def parse_malloy(source: str, *, source_name: str = "<malloy>") -> SemanticIR:
                         column=1,
                     )
                 )
+            if not closed:
+                raise ParseError(
+                    make_diagnostic(
+                        "MALLOY_UNCLOSED_BLOCK",
+                        f"Unclosed extend block for source '{src_name}'",
+                        source=source_name,
+                        line=src_start_line,
+                        column=1,
+                    )
+                )
         raw_sources.append(raw_src)
 
     pk_by_table = {s.name: s.primary_key for s in raw_sources}
@@ -812,6 +1035,7 @@ def parse_malloy(source: str, *, source_name: str = "<malloy>") -> SemanticIR:
                     _tokenize_expr(d_expr, source_name, d_line - 1, d_col),
                     source_name=source_name,
                     known_measures=known_measures,
+                    table_name=raw_src.name,
                 ).parse(),
             )
             for d_name, d_expr, d_line, d_col in raw_src.dimensions
@@ -823,6 +1047,7 @@ def parse_malloy(source: str, *, source_name: str = "<malloy>") -> SemanticIR:
                     _tokenize_expr(m_expr, source_name, m_line - 1, m_col),
                     source_name=source_name,
                     known_measures=known_measures,
+                    table_name=raw_src.name,
                 ).parse(),
             )
             for m_name, m_expr, m_line, m_col in raw_src.measures
