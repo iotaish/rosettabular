@@ -47,7 +47,7 @@
 | :--- | :--- | :--- |
 | **PBIP folder** (`*.pbip` + TMDL) | Supported (multiline DAX, M partitions, relationships, bundled data) | Supported (Power BI Desktop-compatible layout) |
 | **`.pbit`** (template) | Supported (`DataModelSchema` JSON + `DataMashup`) | Supported (UTF-16 LE `DataModelSchema` + `DataMashup` ZIP) |
-| **`.pbix`** (single binary) | Supported (extracts data, M, DAX, and relationships via `pbixray`) | Supported (via optional extra `rosettabular[pbix]` / `pbix-mcp`; embeds data tables, measures, and relationships; calculated columns and ETL M emit warning diagnostics and are not yet embedded) |
+| **`.pbix`** (single binary) | Supported (extracts data, M, DAX, and relationships via `pbixray`) | Supported (via optional extra `rosettabular[pbix]` / `pbix-mcp`; embeds data tables, calculated columns, measures, relationships, and ETL M partitions; auxiliary ETL pipelines are stored as model `Expression` entries with a warning) |
 | **`.xlsx`** (Excel) | Supported (multi-sheet data + embedded Power Query M + PowerPivot model + table and `Summary` live formulas) | Supported (real Excel Tables / ListObjects + live `Summary` formula sheet + calculated-column formulas + embedded `DataMashup` M) |
 
 ## 3. Generated Python Project Layout
@@ -127,7 +127,7 @@ pip install 'rosettabular[pbix]'
 uv add 'rosettabular[pbix]'
 ```
 
-Running `--to pbix` without this extra raises `PBIX_WRITE_DEPS_MISSING`. Currently `.pbix` output embeds data tables (all 7 canonical types; `date` maps to `DateTime`), DAX measures, and many-to-one relationships, while calculated columns (`DimensionIR`) and ETL M pipelines emit warning diagnostics (`PBIX_DIMENSIONS_NOT_EMBEDDED` / `PBIX_M_NOT_EMBEDDED`) and are not yet embedded (partitions use auto-generated "Enter data" queries). Generated `.pbix` files are verified programmatically via `pbixray` and `pbix-mcp`'s `ModelReader`; opening them in Power BI Desktop on Windows remains a manual check (issue #8).
+Running `--to pbix` without this extra raises `PBIX_WRITE_DEPS_MISSING`. `.pbix` output embeds data tables (all 7 canonical types; `date` maps to `DateTime`), same-table calculated columns (`DimensionIR`), DAX measures, many-to-one relationships, and ETL M partitions matching semantic tables. Unsupported or failing calculated columns emit `PBIX_DIMENSIONS_NOT_EMBEDDED` warnings without dropping valid siblings; auxiliary ETL pipelines without a matching table are stored in the model `Expression` table with `PBIX_AUXILIARY_M_EMBEDDED_AS_EXPRESSION`. Generated `.pbix` files are verified programmatically via `pbixray` and `pbix-mcp`'s `ModelReader`; opening them in Power BI Desktop on Windows remains a manual check (issue #8).
 
 For Malloy compilation checks (`validate --format malloy` and tests), install `@malloydata/cli`:
 

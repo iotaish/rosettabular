@@ -47,7 +47,7 @@
 | :--- | :--- | :--- |
 | **PBIP フォルダ**（`*.pbip` + TMDL） | 対応（複数行 DAX・M パーティション・リレーション・同梱データ） | 対応（Power BI Desktop 互換のディレクトリ構成） |
 | **`.pbit`**（テンプレート） | 対応（`DataModelSchema` JSON + `DataMashup`） | 対応（UTF-16 LE `DataModelSchema` + `DataMashup` ZIP） |
-| **`.pbix`**（単一バイナリ） | 対応（`pbixray` で実データ・M・DAX・リレーションを抽出） | 対応（optional extra `rosettabular[pbix]` の `pbix-mcp` 経由。データ・メジャー・リレーションを出力。計算列・ETL M は警告診断付きで未同梱） |
+| **`.pbix`**（単一バイナリ） | 対応（`pbixray` で実データ・M・DAX・リレーションを抽出） | 対応（optional extra `rosettabular[pbix]` の `pbix-mcp` 経由。データ・計算列・メジャー・リレーション・ETL M パーティションを出力。補助 ETL クエリはモデル `Expression` として格納し警告診断を出力） |
 | **`.xlsx`**（Excel） | 対応（複数シート + 埋め込み Power Query M + PowerPivot モデル + テーブル内数式・`Summary` 数式の IR 取込） | 対応（データシートを実 Excel テーブル（ListObject）として定義 + ライブ数式 `Summary` シート + 計算列数式セル + `DataMashup` M 埋め込み） |
 
 ## 3. 生成 Python プロジェクト構成
@@ -128,7 +128,7 @@ pip install 'rosettabular[pbix]'
 uv add 'rosettabular[pbix]'
 ```
 
-未導入の環境で `--to pbix` を実行した場合は `PBIX_WRITE_DEPS_MISSING` 診断を返す。現状の `.pbix` 出力はデータ表（7 型・`date` は `DateTime` に写像）・DAX メジャー・多対一リレーションを同梱し、計算列（`DimensionIR`）と ETL M パイプラインは警告診断（`PBIX_DIMENSIONS_NOT_EMBEDDED` / `PBIX_M_NOT_EMBEDDED`）付きで未同梱である（パーティションは自動生成の "Enter data" クエリになる）。生成ファイルの検証は `pbixray` 読み戻しテストで行うが、Power BI Desktop で実際に開く最終確認は Windows 実機が必要である（issue #8）。
+未導入の環境で `--to pbix` を実行した場合は `PBIX_WRITE_DEPS_MISSING` 診断を返す。`.pbix` 出力はデータ表（7 型・`date` は `DateTime` に写像）・同一テーブルの計算列（`DimensionIR`）・DAX メジャー・多対一リレーション・テーブルに一致する ETL M パーティションを同梱する。非対応／評価失敗の計算列は `PBIX_DIMENSIONS_NOT_EMBEDDED` 警告を出してスキップし、テーブルに対応しない補助 ETL クエリはモデル `Expression` テーブルに格納して `PBIX_AUXILIARY_M_EMBEDDED_AS_EXPRESSION` 警告を出す。生成ファイルの検証は `pbixray` と `pbix-mcp` の `ModelReader` で行うが、Power BI Desktop で実際に開く最終確認は Windows 実機が必要である（issue #8）。
 
 Malloy コンパイル検証（`validate --format malloy` およびテスト実行）を行う場合は、`@malloydata/cli` も導入する。
 
