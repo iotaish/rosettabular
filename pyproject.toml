@@ -18,6 +18,7 @@ classifiers = [
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.12",
     "Topic :: Software Development :: Compilers",
+    "Typing :: Typed",
 ]
 dependencies = [
     "duckdb>=2.0.1",
@@ -35,6 +36,7 @@ pbix = ["pbix-mcp>=0.9.154,<0.10"]
 Homepage = "https://github.com/iotaish/rosettabular"
 Repository = "https://github.com/iotaish/rosettabular"
 Issues = "https://github.com/iotaish/rosettabular/issues"
+Changelog = "https://github.com/iotaish/rosettabular/releases"
 
 [project.scripts]
 rosettabular = "rosettabular.cli:app"

@@ -103,24 +103,41 @@ v0.5.0 で追加。Excel のライブ数式を IR 経由で往復させ、Excel 
 
 ## 5. セットアップ
 
-Python 3.12 以上と `uv`、および Malloy コンパイル検証用の `@malloydata/cli` を用意する。
+Python 3.12 以上が必要である。PyPI からインストールできる。
 
 ```sh
-uv sync
-npm install -g @malloydata/cli
+pip install rosettabular
+# uv プロジェクトへ追加する場合
+uv add rosettabular
+# CLI としてグローバル導入する場合
+uv tool install rosettabular
 ```
 
 `.pbix` への書き出し（`--to pbix`）には optional extra の `pbix-mcp`（Pure Python 製 PBIX/VertiPaq ライター）が必要である。
 
 ```sh
+pip install 'rosettabular[pbix]'
+# uv プロジェクトへ追加する場合
 uv add 'rosettabular[pbix]'
 ```
 
 未導入の環境で `--to pbix` を実行した場合は `PBIX_WRITE_DEPS_MISSING` 診断を返す。現状の `.pbix` 出力はデータ表（7 型・`date` は `DateTime` に写像）・DAX メジャー・多対一リレーションを同梱し、計算列（`DimensionIR`）と ETL M パイプラインは警告診断（`PBIX_DIMENSIONS_NOT_EMBEDDED` / `PBIX_M_NOT_EMBEDDED`）付きで未同梱である（パーティションは自動生成の "Enter data" クエリになる）。生成ファイルの検証は `pbixray` 読み戻しテストで行うが、Power BI Desktop で実際に開く最終確認は Windows 実機が必要である（issue #8）。
 
+Malloy コンパイル検証（`validate --format malloy` およびテスト実行）を行う場合は、`@malloydata/cli` も導入する。
+
+```sh
+npm install -g @malloydata/cli
+```
+
+ソースから開発・検証する場合は `uv` で依存関係を同期する。
+
+```sh
+uv sync
+```
+
 ## 6. CLI 使用例
 
-プロジェクト丸ごとの双方向変換および単体変換の主なコマンドは次の通り。
+プロジェクト丸ごとの双方向変換および単体変換の主なコマンドは次の通り。`pip` や `uv tool` で導入した場合は、先頭の `uv run` を省いて `rosettabular ...` と直接実行できる。
 
 ```sh
 # プロジェクト単位の双方向変換（--from は拡張子やディレクトリ構成から自動判別可）
