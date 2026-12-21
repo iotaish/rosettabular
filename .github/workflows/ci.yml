@@ -11,6 +11,12 @@ on:
 jobs:
   verify:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13", "3.14"]
+    env:
+      UV_PYTHON: ${{ matrix.python-version }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -20,11 +26,14 @@ jobs:
         with:
           enable-cache: true
 
-      - name: Install Python 3.12
-        run: uv python install 3.12
+      - name: Install Python ${{ matrix.python-version }}
+        run: uv python install ${{ matrix.python-version }}
 
       - name: Sync dependencies
-        run: uv sync --frozen
+        run: uv sync --frozen --python ${{ matrix.python-version }}
+
+      - name: Show Python version
+        run: uv run --python ${{ matrix.python-version }} python --version
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -35,19 +44,23 @@ jobs:
         run: npm install -g @malloydata/cli
 
       - name: Run ruff check
-        run: uv run ruff check
+        if: matrix.python-version == '3.12'
+        run: uv run --python ${{ matrix.python-version }} ruff check
 
       - name: Run ruff format check
-        run: uv run ruff format --check
+        if: matrix.python-version == '3.12'
+        run: uv run --python ${{ matrix.python-version }} ruff format --check
 
       - name: Run mypy strict
-        run: uv run mypy --strict src tests
+        if: matrix.python-version == '3.12'
+        run: uv run --python ${{ matrix.python-version }} mypy --strict src tests
 
       - name: Run pyright
-        run: uv run pyright
+        if: matrix.python-version == '3.12'
+        run: uv run --python ${{ matrix.python-version }} pyright
 
       - name: Run pytest
-        run: uv run pytest -v
+        run: uv run --python ${{ matrix.python-version }} pytest -v
 
       - name: Build sdist and wheel
         run: uv build
@@ -55,7 +68,8 @@ jobs:
       - name: Verify wheel metadata and clean install smoke test
         run: |
           set -euo pipefail
-          uv run python -c '
+          PY_VER="${{ matrix.python-version }}"
+          uv run --python "$PY_VER" python -c '
           import tomllib, zipfile
           from pathlib import Path
           ver = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
@@ -73,21 +87,22 @@ jobs:
               meta_entries = [n for n in names if n.endswith(".dist-info/METADATA")]
               assert len(meta_entries) == 1, f"Expected 1 METADATA, found {meta_entries}"
               metadata = zf.read(meta_entries[0]).decode("utf-8")
-              assert f"Version: {ver}" in metadata.splitlines(), f"Version: {ver} missing in METADATA"
-              assert "Description-Content-Type: text/markdown" in metadata.splitlines(), "Missing markdown Description-Content-Type"
-              assert "License-Expression: MIT" in metadata.splitlines(), "Missing License-Expression: MIT"
-              assert not any(line.startswith("License ::") for line in metadata.splitlines()), "Unexpected License :: classifier"
+              lines = metadata.splitlines()
+              assert f"Version: {ver}" in lines, f"Version: {ver} missing in METADATA"
+              assert "Description-Content-Type: text/markdown" in lines, "Missing markdown Description-Content-Type"
+              assert "License-Expression: MIT" in lines, "Missing License-Expression: MIT"
+              assert not any(line.startswith("License ::") for line in lines), "Unexpected License :: classifier"
           print(f"Metadata verified for {wheel.name} and {sdists[0].name}")
           '
           WHEEL=$(echo dist/rosettabular-*.whl)
-          VER=$(uv run python -c 'import tomllib; from pathlib import Path; print(tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"])')
-          ACTUAL_VER=$(uv run --isolated --no-project --python 3.12 --with "$WHEEL" rosettabular --version)
+          VER=$(uv run --python "$PY_VER" python -c 'import tomllib; from pathlib import Path; print(tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"])')
+          ACTUAL_VER=$(uv run --isolated --no-project --python "$PY_VER" --with "$WHEEL" rosettabular --version)
           test "$ACTUAL_VER" = "rosettabular $VER" || { echo "Expected 'rosettabular $VER', got '$ACTUAL_VER'"; exit 1; }
-          uv run --isolated --no-project --python 3.12 --with "$WHEEL" python -c "import rosettabular, pathlib; p = pathlib.Path(rosettabular.__file__).resolve(); assert 'site-packages' in p.parts, p"
-          uv run --isolated --no-project --python 3.12 --with "$WHEEL" rosettabular transpile --from m --to polars --input tests/fixtures/etl_pipeline.m > /dev/null
-          uv run --isolated --no-project --python 3.12 --with "$WHEEL" rosettabular transpile --from tmdl --to malloy --input tests/fixtures/semantic_model.tmdl > /dev/null
+          uv run --isolated --no-project --python "$PY_VER" --with "$WHEEL" python -c "import rosettabular, pathlib; p = pathlib.Path(rosettabular.__file__).resolve(); assert 'site-packages' in p.parts, p"
+          uv run --isolated --no-project --python "$PY_VER" --with "$WHEEL" rosettabular transpile --from m --to polars --input tests/fixtures/etl_pipeline.m > /dev/null
+          uv run --isolated --no-project --python "$PY_VER" --with "$WHEEL" rosettabular transpile --from tmdl --to malloy --input tests/fixtures/semantic_model.tmdl > /dev/null
           TMPDIR=$(mktemp -d)
           trap 'rm -rf "$TMPDIR"' EXIT
-          uv run --isolated --no-project --python 3.12 --with "$WHEEL" rosettabular excel-to-parquet tests/fixtures/sales.xlsx "$TMPDIR/sales.parquet"
+          uv run --isolated --no-project --python "$PY_VER" --with "$WHEEL" rosettabular excel-to-parquet tests/fixtures/sales.xlsx "$TMPDIR/sales.parquet"
           test -s "$TMPDIR/sales.parquet"
-          echo "Clean install smoke test passed"
+          echo "Clean install smoke test passed on Python $PY_VER"
