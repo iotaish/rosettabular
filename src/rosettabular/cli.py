@@ -12,7 +12,7 @@ import typer
 from rosettabular import __version__
 from rosettabular.emitters import compile_malloy, emit_m, emit_malloy, emit_polars, emit_tmdl
 from rosettabular.io import excel_to_parquet as convert_excel_to_parquet
-from rosettabular.ir import DataType, ProjectIR, RosettabularError
+from rosettabular.ir import DataType, Diagnostic, ProjectIR, RosettabularError
 from rosettabular.parsers import parse_m, parse_malloy, parse_polars, parse_tmdl
 from rosettabular.projects import (
     audit_project,
@@ -59,7 +59,14 @@ def _read_source(input_path: Path | None) -> tuple[str, str]:
     if not input_path.exists():
         typer.echo(f"Error: input file not found: {input_path}", err=True)
         raise typer.Exit(code=1)
-    return (input_path.read_text(encoding="utf-8"), str(input_path))
+    if not input_path.is_file():
+        typer.echo(f"Error: input path is not a file: {input_path}", err=True)
+        raise typer.Exit(code=1)
+    try:
+        return (input_path.read_text(encoding="utf-8"), str(input_path))
+    except (OSError, UnicodeDecodeError) as exc:
+        typer.echo(f"Error: failed to read input file '{input_path}': {exc}", err=True)
+        raise typer.Exit(code=1) from exc
 
 
 def _write_output(text: str, output_path: Path | None) -> None:
@@ -163,13 +170,12 @@ def excel_to_parquet_cmd(
     ] = None,
 ) -> None:
     """Convert an Excel worksheet to Parquet with inferred or explicit schema."""
-    sheet_arg: str | int = int(sheet) if sheet.isdigit() else sheet
     parsed_schema = _parse_schema_spec(schema) if schema is not None else None
     try:
         written = convert_excel_to_parquet(
             excel_path,
             parquet_path,
-            sheet=sheet_arg,
+            sheet=sheet,
             schema=parsed_schema,
         )
     except RosettabularError as exc:
@@ -237,10 +243,7 @@ def validate_cmd(
     ] = None,
 ) -> None:
     """Validate generated Polars syntax (ast.parse) or Malloy compilation (malloy-cli)."""
-    if not input_path.exists():
-        typer.echo(f"Error: input file not found: {input_path}", err=True)
-        raise typer.Exit(code=1)
-    content = input_path.read_text(encoding="utf-8")
+    content, _ = _read_source(input_path)
 
     if fmt == "polars":
         try:
@@ -254,8 +257,13 @@ def validate_cmd(
         typer.echo(f"Valid Polars syntax: {input_path}")
         return
 
+    workdir = (
+        input_path.parent.parent
+        if input_path.parent.name == "semantic" and (input_path.parent.parent / "data").is_dir()
+        else input_path.parent
+    )
     try:
-        sql = compile_malloy(content, query=query, workdir=input_path.parent)
+        sql = compile_malloy(content, query=query, workdir=workdir)
     except RosettabularError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=1) from exc
@@ -325,6 +333,7 @@ def project_cmd(
     resolved_from = (
         source_format if source_format is not None else _detect_project_format(input_path)
     )
+    write_diags: list[Diagnostic] = []
     try:
         if resolved_from == "excel":
             bundle = read_excel_project(input_path)
@@ -344,12 +353,15 @@ def project_cmd(
         elif target_format == "pbit":
             written = write_pbit(bundle, output_path)
         elif target_format == "pbix":
-            written = write_pbix_project(bundle, output_path)
+            written = write_pbix_project(bundle, output_path, diagnostics=write_diags)
         else:
-            written = write_excel_project(bundle, output_path)
+            written = write_excel_project(bundle, output_path, diagnostics=write_diags)
     except RosettabularError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=1) from exc
+
+    for diag in (*bundle.ir.diagnostics, *write_diags):
+        typer.echo(f"[{diag.code}] {diag.message}", err=True)
 
     typer.echo(str(written))
 

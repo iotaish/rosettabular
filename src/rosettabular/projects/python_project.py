@@ -9,12 +9,13 @@ from pathlib import Path
 import polars as pl
 
 from rosettabular.emitters import emit_malloy, emit_polars
-from rosettabular.ir import EtlIR, ProjectIR, SemanticIR, TableIR
+from rosettabular.ir import EtlIR, ParseError, ProjectIR, SemanticIR, TableIR, make_diagnostic
 from rosettabular.parsers import parse_malloy, parse_polars
 from rosettabular.projects.bundle import (
     ProjectBundle,
     ensure_bundle_layers,
     infer_table_ir_from_df,
+    safe_child_path,
 )
 
 _SAFE_PKG_NAME_RE = re.compile(r"[^a-zA-Z0-9_-]+")
@@ -53,7 +54,7 @@ def main() -> None:
         con = duckdb.connect()
         try:
             for pq_file in sorted(data_dir.glob("*.parquet")):
-                cur = con.execute(f"SELECT COUNT(*) FROM '{pq_file}'")
+                cur = con.execute("SELECT COUNT(*) FROM read_parquet(?)", [str(pq_file)])
                 row = cur.fetchone()
                 count = row[0] if row is not None else 0
                 print(f"[DuckDB] {pq_file.name}: {count} rows")
@@ -66,21 +67,30 @@ if __name__ == "__main__":
 """
 
 
+def _has_executable_python(source: str) -> bool:
+    return any(line.strip() and not line.strip().startswith("#") for line in source.splitlines())
+
+
 def write_python_project(bundle: ProjectBundle, output_dir: Path | str) -> Path:
     """Write a ProjectBundle as a runnable uv Python project directory."""
     out = Path(output_dir)
-    out.mkdir(parents=True, exist_ok=True)
     data_dir = out / "data"
     etl_dir = out / "etl"
     semantic_dir = out / "semantic"
+
+    normalized = ensure_bundle_layers(bundle, data_dir_prefix="data")
+    parquet_targets: list[tuple[Path, pl.DataFrame]] = [
+        (safe_child_path(data_dir, f"{table_name}.parquet", label="table"), df)
+        for table_name, df in normalized.data_tables.items()
+    ]
+
+    out.mkdir(parents=True, exist_ok=True)
     data_dir.mkdir(parents=True, exist_ok=True)
     etl_dir.mkdir(parents=True, exist_ok=True)
     semantic_dir.mkdir(parents=True, exist_ok=True)
 
-    normalized = ensure_bundle_layers(bundle, data_dir_prefix="data")
-
-    for table_name, df in normalized.data_tables.items():
-        df.write_parquet(data_dir / f"{table_name}.parquet")
+    for pq_path, df in parquet_targets:
+        df.write_parquet(pq_path)
 
     pkg_name = _sanitize_project_name(normalized.ir.name)
     pyproject_text = (
@@ -95,7 +105,10 @@ def write_python_project(bundle: ProjectBundle, output_dir: Path | str) -> Path:
     (etl_dir / "__init__.py").write_text(
         '"""Generated Polars ETL pipelines."""\n', encoding="utf-8"
     )
-    (etl_dir / "pipeline.py").write_text(emit_polars(normalized.ir.etl), encoding="utf-8")
+    pipeline_code = (
+        emit_polars(normalized.ir.etl) if normalized.ir.etl.pipelines else "# No ETL pipelines\n"
+    )
+    (etl_dir / "pipeline.py").write_text(pipeline_code, encoding="utf-8")
     (semantic_dir / "model.malloy").write_text(
         emit_malloy(normalized.ir.semantic), encoding="utf-8"
     )
@@ -106,10 +119,31 @@ def write_python_project(bundle: ProjectBundle, output_dir: Path | str) -> Path:
 def read_python_project(project_dir: Path | str) -> ProjectBundle:
     """Read a generated uv Python project directory back into a ProjectBundle."""
     root = Path(project_dir)
+    if not root.is_dir():
+        raise ParseError(
+            make_diagnostic(
+                "PYTHON_PROJECT_NOT_FOUND",
+                f"Python project directory not found: {root}",
+                source=str(root),
+                line=1,
+                column=1,
+            )
+        )
     project_name = root.name
     pyproject_path = root / "pyproject.toml"
     if pyproject_path.exists():
-        meta = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+        try:
+            meta = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+        except tomllib.TOMLDecodeError as exc:
+            raise ParseError(
+                make_diagnostic(
+                    "PYTHON_INVALID_PYPROJECT",
+                    f"Failed to parse pyproject.toml: {exc}",
+                    source=str(pyproject_path),
+                    line=1,
+                    column=1,
+                )
+            ) from exc
         raw_name = meta.get("project", {}).get("name")
         if isinstance(raw_name, str) and raw_name.strip():
             project_name = raw_name.strip()
@@ -123,10 +157,12 @@ def read_python_project(project_dir: Path | str) -> ProjectBundle:
     etl_ir = EtlIR()
     pipeline_path = root / "etl" / "pipeline.py"
     if pipeline_path.exists():
-        etl_ir = parse_polars(
-            pipeline_path.read_text(encoding="utf-8"),
-            source_name=str(pipeline_path),
-        )
+        pipeline_text = pipeline_path.read_text(encoding="utf-8")
+        if _has_executable_python(pipeline_text):
+            etl_ir = parse_polars(
+                pipeline_text,
+                source_name=str(pipeline_path),
+            )
 
     semantic_ir = SemanticIR()
     malloy_path = root / "semantic" / "model.malloy"

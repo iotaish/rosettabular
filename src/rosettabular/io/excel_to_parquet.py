@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import zipfile
 from collections.abc import Mapping
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -11,7 +12,7 @@ import openpyxl
 import polars as pl
 from polars.datatypes import DataTypeClass
 
-from rosettabular.ir.diagnostics import RosettabularError, make_diagnostic
+from rosettabular.ir.diagnostics import ParseError, RosettabularError, make_diagnostic
 from rosettabular.ir.etl_ir import DataType
 
 _POLARS_TYPE_MAP: dict[DataType, pl.DataType | DataTypeClass] = {
@@ -124,10 +125,10 @@ def _infer_column_dtype(values: list[object]) -> DataType:
         return "float64"
     if all(isinstance(v, Decimal) for v in non_null):
         return "decimal"
-    if all(isinstance(v, dt.datetime) for v in non_null):
-        return "datetime"
-    if all(isinstance(v, dt.date) for v in non_null):
+    if all(isinstance(v, dt.date) and not isinstance(v, dt.datetime) for v in non_null):
         return "date"
+    if all(isinstance(v, dt.date) for v in non_null):
+        return "datetime"
     return "string"
 
 
@@ -154,7 +155,18 @@ def excel_to_parquet(
             )
         )
 
-    workbook = openpyxl.load_workbook(src_path, data_only=True, read_only=True)
+    try:
+        workbook = openpyxl.load_workbook(src_path, data_only=True, read_only=True)
+    except (zipfile.BadZipFile, OSError, KeyError, ValueError) as exc:
+        raise ParseError(
+            make_diagnostic(
+                "EXCEL_READ_ERROR",
+                f"Failed to read Excel workbook '{src_path}': {exc}",
+                source=src_label,
+                line=1,
+                column=1,
+            )
+        ) from exc
     try:
         if isinstance(sheet, int):
             if sheet < 0 or sheet >= len(workbook.sheetnames):
@@ -168,8 +180,11 @@ def excel_to_parquet(
                     )
                 )
             worksheet = workbook.worksheets[sheet]
-        else:
-            if sheet not in workbook.sheetnames:
+        elif sheet in workbook.sheetnames:
+            worksheet = workbook[sheet]
+        elif sheet.isascii() and sheet.isdigit():
+            idx = int(sheet)
+            if idx < 0 or idx >= len(workbook.sheetnames):
                 raise RosettabularError(
                     make_diagnostic(
                         "IO_SHEET_NOT_FOUND",
@@ -179,7 +194,17 @@ def excel_to_parquet(
                         column=1,
                     )
                 )
-            worksheet = workbook[sheet]
+            worksheet = workbook.worksheets[idx]
+        else:
+            raise RosettabularError(
+                make_diagnostic(
+                    "IO_SHEET_NOT_FOUND",
+                    f"Sheet '{sheet}' not found (available: {workbook.sheetnames})",
+                    source=src_label,
+                    line=1,
+                    column=1,
+                )
+            )
 
         rows_iter = worksheet.iter_rows(values_only=True)
         header_row = next(rows_iter, None)

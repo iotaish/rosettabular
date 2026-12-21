@@ -367,3 +367,195 @@ def test_audit_real_world_m_patterns_etl_coverage() -> None:
     rendered = format_audit_report(report)
     assert "etl: 5/6" in rendered
     assert "M_UNSUPPORTED_CLOUD_SOURCE" in rendered
+
+
+def test_audit_pbixray_skips_numeric_zero_inactive_relationship() -> None:
+    class _InactiveZeroModel:
+        schema = pd.DataFrame(
+            [
+                {"TableName": "sales", "ColumnName": "product_id", "PandasDataType": "int64"},
+                {"TableName": "products", "ColumnName": "product_id", "PandasDataType": "int64"},
+            ]
+        )
+        dax_columns = pd.DataFrame([])
+        dax_measures = pd.DataFrame([])
+        power_query = pd.DataFrame([])
+        relationships = pd.DataFrame(
+            [
+                {
+                    "FromTableName": "sales",
+                    "FromColumnName": "product_id",
+                    "ToTableName": "products",
+                    "ToColumnName": "product_id",
+                    "CrossFilteringBehavior": "BothDirections",
+                    "Cardinality": "M:M",
+                    "IsActive": 0,
+                }
+            ]
+        )
+
+    report = audit_pbixray_model(_InactiveZeroModel(), source_name="inactive.pbix")
+    assert report.summary.total == 0
+
+
+def test_audit_excel_live_formulas_and_error_handling(tmp_path: Path) -> None:
+    import openpyxl
+    import pytest
+    from openpyxl.worksheet.table import Table, TableStyleInfo
+
+    from rosettabular.ir import ParseError
+
+    xlsx_path = tmp_path / "formulas.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws.title = "sales"
+    ws.append(["id", "amount", "double_amt", "bad_calc"])
+    ws.append([1, 10.0, None, None])
+    ws.append([2, 20.0, None, None])
+    ws["C2"] = "=[@amount]*2"
+    ws["C3"] = "=[@amount]*2"
+    ws["D2"] = "=VLOOKUP([@id], sales, 2)"
+    ws["D3"] = "=VLOOKUP([@id], sales, 2)"
+    tbl = Table(displayName="sales", ref="A1:D3")
+    tbl.tableStyleInfo = TableStyleInfo(name="TableStyleMedium9", showRowStripes=True)
+    ws.add_table(tbl)
+
+    sum_ws = wb.create_sheet("Summary")
+    sum_ws.append(["table", "measure", "value"])
+    sum_ws.append(["sales", "total_amount", "=SUM(sales[amount])"])
+    sum_ws.append(["sales", "bad_measure", "=VLOOKUP(A2, sales, 2)"])
+    wb.save(xlsx_path)
+    wb.close()
+
+    report = audit_project(xlsx_path)
+    assert report.format == "excel"
+    by_name = {(item.category, item.name): item for item in report.items}
+    assert by_name[("etl", "sales.double_amt")].supported is True
+    assert by_name[("etl", "sales.bad_calc")].supported is False
+    bad_calc_diag = by_name[("etl", "sales.bad_calc")].diagnostic
+    assert bad_calc_diag is not None
+    assert bad_calc_diag.code == "EXCEL_FORMULA_UNSUPPORTED_FUNCTION"
+    assert by_name[("measure", "sales.total_amount")].supported is True
+    assert by_name[("measure", "sales.bad_measure")].supported is False
+    bad_measure_diag = by_name[("measure", "sales.bad_measure")].diagnostic
+    assert bad_measure_diag is not None
+    assert bad_measure_diag.code == "EXCEL_FORMULA_UNSUPPORTED_FUNCTION"
+
+    # Corrupt Excel file raises ParseError("EXCEL_READ_ERROR").
+    corrupt_xlsx = tmp_path / "corrupt.xlsx"
+    corrupt_xlsx.write_bytes(b"not a zip")
+    with pytest.raises(ParseError) as exc_info:
+        audit_project(corrupt_xlsx)
+    assert exc_info.value.diagnostic.code == "EXCEL_READ_ERROR"
+
+    # Non-existent path raises ParseError("AUDIT_PATH_NOT_FOUND").
+    with pytest.raises(ParseError) as missing_exc:
+        audit_project(tmp_path / "does_not_exist.xlsx")
+    assert missing_exc.value.diagnostic.code == "AUDIT_PATH_NOT_FOUND"
+
+    # Corrupt .pbix raises ParseError("PBIX_READ_ERROR").
+    corrupt_pbix = tmp_path / "corrupt.pbix"
+    corrupt_pbix.write_bytes(b"not a pbix")
+    with pytest.raises(ParseError) as pbix_exc:
+        audit_project(corrupt_pbix)
+    assert pbix_exc.value.diagnostic.code == "PBIX_READ_ERROR"
+
+
+def test_audit_pbit_and_pbip_edge_cases(tmp_path: Path) -> None:
+    import zipfile
+
+    # PBIT with system table, inactive relationship, M:M relationship, unsupported TMSL type,
+    # and a measure referencing a calculated column.
+    schema = {
+        "name": "pbit_audit_demo",
+        "model": {
+            "tables": [
+                {
+                    "name": "LocalDateTable_123",
+                    "columns": [{"name": "Date", "dataType": "binary"}],
+                },
+                {
+                    "name": "sales",
+                    "columns": [
+                        {"name": "amount", "dataType": "double"},
+                        {"name": "raw_blob", "dataType": "binary"},
+                        {
+                            "name": "double_amt",
+                            "type": "calculated",
+                            "expression": "sales[amount] * 2",
+                        },
+                    ],
+                    "measures": [
+                        {"name": "total_double", "expression": "SUM(sales[double_amt])"},
+                    ],
+                },
+            ],
+            "relationships": [
+                {
+                    "fromTable": "sales",
+                    "fromColumn": "id",
+                    "toTable": "products",
+                    "toColumn": "id",
+                    "fromCardinality": "many",
+                    "toCardinality": "many",
+                    "crossFilteringBehavior": "oneDirection",
+                    "isActive": True,
+                },
+                {
+                    "fromTable": "sales",
+                    "fromColumn": "id",
+                    "toTable": "products",
+                    "toColumn": "id",
+                    "fromCardinality": "many",
+                    "toCardinality": "many",
+                    "crossFilteringBehavior": "bothDirections",
+                    "isActive": False,
+                },
+            ],
+        },
+    }
+    pbit_path = tmp_path / "edge.pbit"
+    with zipfile.ZipFile(pbit_path, mode="w") as zf:
+        zf.writestr("DataModelSchema", json.dumps(schema).encode("utf-16-le"))
+
+    pbit_rep = audit_project(pbit_path)
+    assert "PBIT_UNSUPPORTED_TYPE" in pbit_rep.error_code_counts
+    assert "UNSUPPORTED_CARDINALITY" in pbit_rep.error_code_counts
+    # Measure referencing calculated column must be supported.
+    measure_items = [i for i in pbit_rep.items if i.category == "measure"]
+    assert len(measure_items) == 1
+    assert measure_items[0].supported is True
+    # Inactive relationship skipped; only 1 active relationship audited.
+    rel_items = [i for i in pbit_rep.items if i.category == "relationship"]
+    assert len(rel_items) == 1
+    assert rel_items[0].supported is False
+
+    # PBIP missing definition/ must report PBIP_MISSING_DEFINITION.
+    pbip_missing = tmp_path / "pbip_no_def"
+    (pbip_missing / "demo.SemanticModel").mkdir(parents=True)
+    missing_rep = audit_project(pbip_missing)
+    assert "PBIP_MISSING_DEFINITION" in missing_rep.error_code_counts
+
+    # PBIP with UTF-8 BOM .tmdl and inline relationship in tables/*.tmdl.
+    pbip_bom = tmp_path / "pbip_bom"
+    tables_dir = pbip_bom / "demo.SemanticModel" / "definition" / "tables"
+    tables_dir.mkdir(parents=True)
+    tmdl_bom = (
+        "table sales\n"
+        "\tcolumn product_id\n"
+        "\t\tdataType: int64\n"
+        "\tcolumn amount\n"
+        "\t\tdataType: double\n"
+        "\tmeasure total = SUM(sales[amount])\n"
+        "\n"
+        "relationship rel_sales_prod\n"
+        "\tfromColumn: sales.product_id\n"
+        "\ttoColumn: products.product_id\n"
+        "\tcrossFilteringBehavior: oneDirection\n"
+    )
+    (tables_dir / "sales.tmdl").write_bytes(b"\xef\xbb\xbf" + tmdl_bom.encode("utf-8"))
+    bom_rep = audit_project(pbip_bom)
+    assert bom_rep.summary.unsupported == 0
+    assert any(i.category == "relationship" and i.supported for i in bom_rep.items)
+    assert any(i.category == "measure" and i.supported for i in bom_rep.items)

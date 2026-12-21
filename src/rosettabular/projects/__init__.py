@@ -18,6 +18,7 @@ from rosettabular.projects.bundle import (
     ir_dtype_to_polars,
     normalize_bundle_for_data_dir,
     polars_dtype_to_ir,
+    safe_child_path,
 )
 from rosettabular.projects.datamashup import (
     decode_datamashup_bytes,
@@ -58,6 +59,7 @@ __all__ = [
     "read_pbit",
     "read_pbix",
     "read_python_project",
+    "safe_child_path",
     "write_excel_project",
     "write_pbip_project",
     "write_pbit",
