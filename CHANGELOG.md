@@ -1,0 +1,50 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+
+- English `README.md` with PyPI / Python / CI / MIT badges, Japanese `README.ja.md`, and `CHANGELOG.md`.
+- Python 3.13 and 3.14 support in CI matrix and package classifiers.
+
+## [0.5.0] - 2026-12-21
+
+### Added
+
+- `.pbix` writing via the optional `rosettabular[pbix]` extra (`pbix-mcp`), embedding data tables across all seven canonical types (`Decimal` precision preserved, `date` mapped to `DateTime`), DAX measures, and many-to-one relationships with atomic file replacement (#8, #9).
+- Cross-validation test suite comparing M and DAX parsers against `pbi-parsers` (dev-only dependency), plus documentation of `datamashup.py` design boundaries (#10).
+- GitHub Actions release workflow with PyPI Trusted Publishing (OIDC), wheel metadata checks, and isolated clean-venv CLI smoke tests (#14).
+- MIT `LICENSE`, `src/rosettabular/py.typed` marker, `Typing :: Typed` classifier, and `Changelog` project URL (#13, #14).
+
+### Fixed
+
+- ETL / M / Polars soundness and roundtrip fidelity: 3-argument `Table.TransformColumnTypes`, linear `let` dataflow validation, `not` precedence, Polars `.join()` defaulting to `inner`, Polars 2.x safe casts, `Int64` date functions, identifier/reserved-word escaping, and recursion-depth guards (#12).
+- Semantic / TMDL / DAX / Malloy / Excel formula soundness: `pick` parenthesization, `DIVIDE` `is null` guards, non-destructive `compile_malloy` temp files, reserved-word quoting, rejection of unknown clauses / cross-table aggregations / `isActive: false`, multiline TMDL DAX/M fences, and cross-table `SUMIFS`/`COUNTIFS` guards (#11).
+- Projects / Excel I/O / audit / CLI soundness: `safe_child_path` traversal protection, `IsActive = 0` relationship skip fix, empty-table type preservation, Excel mixed-type / totals-row / `"="` string handling, live Excel formula auditing, PBIP UTF-8 BOM / `expressions.tmdl` / `LiteralTableStep` loading, parameterized DuckDB queries in generated `main.py`, numeric Excel sheet names, `validate --format malloy` working-directory resolution, and stderr diagnostic formatting (#13).
+
+### Removed
+
+- Unused runtime dependency `xlsxwriter` (#13).
+
+## [0.4.0] - 2026-12-20
+
+### Added
+
+- Real-world Power Query M syntax support: `Table.FromRows` (literal and embedded base64/deflate/JSON), `Table.ReplaceValue` with `Replacer.ReplaceText`, `Excel.Workbook` navigation syntax, referenced `Table.PromoteHeaders`, M string escapes, and `M_UNSUPPORTED_CLOUD_SOURCE` diagnostics (#6).
+- Bidirectional Excel structured-reference formulas (`SUM`, `AVERAGE`, `COUNT`, `COUNTA`, `MIN`, `MAX`, `SUMIFS`, `COUNTIFS`, `IF`, arithmetic/comparisons, `Table[col]`, `Table[[#This Row],[col]]`) with real Excel Tables and live `Summary` sheets (#5).
+- Project-wide bidirectional conversion across PBIP, `.pbit`, `.pbix` (read), `.xlsx`, and runnable `uv` Python projects (#3).
+- Safe-subset expansion, Malloy `is not null` conformance, and `audit` coverage diagnostics (#4).
+- Initial canonical IR, parsers, emitters, Excel-to-Parquet helper, CLI, and CI workflow (#2).
+
+### Fixed
+
+- Deterministic sanitization and roundtrip name restoration for non-identifier Polars pipeline names (#7).
+
+[Unreleased]: https://github.com/iotaish/rosettabular/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/iotaish/rosettabular/compare/v0.4.0...v0.5.0
+[0.4.0]: https://github.com/iotaish/rosettabular/releases/tag/v0.4.0
