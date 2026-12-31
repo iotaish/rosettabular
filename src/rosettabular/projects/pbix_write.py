@@ -10,10 +10,12 @@ Scope of this writer:
 
 - Data tables are embedded as VertiPaq tables (all seven canonical data types;
   ``date`` maps to ``DateTime`` because the builder has no pure Date type).
-- Same-table calculated columns (``DimensionIR``) are evaluated in dependency
-  order, encoded as VertiPaq columns via ``PBIXBuilder.add_table(..., calc_columns=...)``,
-  and re-stamped to ``Type = 2`` with their DAX expression in the metadata
-  SQLite post-pass. Unsupported or failing calculated columns emit a
+- Calculated columns (``DimensionIR``), including single-hop and multi-hop
+  cross-table ``RELATED(...)`` lookups along unique many-to-one relationship
+  paths, are evaluated in table/column dependency order, encoded as VertiPaq
+  columns via ``PBIXBuilder.add_table(..., calc_columns=...)``, and re-stamped
+  to ``Type = 2`` with their DAX expression in the metadata SQLite post-pass.
+  Unsupported or failing calculated columns emit a
   ``PBIX_DIMENSIONS_NOT_EMBEDDED`` warning without dropping valid siblings.
 - Measures are attached as DAX measures via :func:`emit_dax`.
 - Many-to-one relationships are attached with single-direction cross-filtering
@@ -35,7 +37,7 @@ import sqlite3
 import tempfile
 import warnings
 import zipfile
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
@@ -53,6 +55,7 @@ from rosettabular.ir import (
     EtlIR,
     FilteredExpr,
     MeasureRefExpr,
+    RelationshipIR,
     RosettabularError,
     SemanticBinaryExpr,
     SemanticExpr,
@@ -145,19 +148,156 @@ def _note(diagnostic: Diagnostic, diagnostics: list[Diagnostic] | None) -> None:
         warnings.warn(f"[{diagnostic.code}] {diagnostic.message}", stacklevel=3)
 
 
-def _collect_same_table_col_refs(
+def _topo_sort_semantic_tables(
+    tables: tuple[TableIR, ...],
+    relationships: tuple[RelationshipIR, ...],
+) -> list[TableIR]:
+    """Order ``to_table`` (one-side) before ``from_table`` (many-side); cycles stay deterministic."""
+    by_name = {t.name: t for t in tables}
+    deps: dict[str, set[str]] = {t.name: set() for t in tables}
+    for rel in relationships:
+        if rel.from_table in deps and rel.to_table in by_name and rel.from_table != rel.to_table:
+            deps[rel.from_table].add(rel.to_table)
+
+    ordered: list[TableIR] = []
+    placed: set[str] = set()
+    remaining = sorted(tables, key=lambda t: t.name)
+    while remaining:
+        progressed = False
+        next_remaining: list[TableIR] = []
+        for tbl in remaining:
+            if deps[tbl.name] <= placed:
+                ordered.append(tbl)
+                placed.add(tbl.name)
+                progressed = True
+            else:
+                next_remaining.append(tbl)
+        if not progressed:
+            ordered.extend(next_remaining)
+            break
+        remaining = next_remaining
+    return ordered
+
+
+def _resolve_related_path(
+    start_table: str,
+    target_table: str,
+    rels_by_from: Mapping[str, list[RelationshipIR]],
+) -> tuple[tuple[RelationshipIR, ...] | None, str | None]:
+    """Find a unique simple many-to-one relationship path from ``start_table`` to ``target_table``."""
+    found: list[tuple[RelationshipIR, ...]] = []
+
+    def _dfs(current: str, path: list[RelationshipIR], visited: set[str]) -> None:
+        if len(found) >= 2:
+            return
+        for rel in rels_by_from.get(current, ()):
+            if rel.to_table in visited:
+                continue
+            path.append(rel)
+            if rel.to_table == target_table:
+                found.append(tuple(path))
+            else:
+                visited.add(rel.to_table)
+                _dfs(rel.to_table, path, visited)
+                visited.remove(rel.to_table)
+            path.pop()
+            if len(found) >= 2:
+                return
+
+    _dfs(start_table, [], {start_table})
+    if not found:
+        return None, f"no many-to-one relationship path from '{start_table}' to '{target_table}'"
+    if len(found) >= 2:
+        return (
+            None,
+            f"ambiguous many-to-one relationship paths from '{start_table}' to '{target_table}'",
+        )
+    return found[0], None
+
+
+def _lookup_key(value: object) -> object | None:
+    """Normalize a relationship key value for hash-based lookup; None means unmatchable."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return ("bool", value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return None
+        return ("num", value)
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            return None
+        return ("num", value)
+    if isinstance(value, int):
+        return ("num", value)
+    if type(value) is dt.date:
+        return ("dt", dt.datetime(value.year, value.month, value.day))
+    if isinstance(value, dt.datetime):
+        return ("dt", value)
+    return ("val", value)
+
+
+def _get_or_build_edge_index(
+    rel: RelationshipIR,
+    *,
+    col_types_by_table: Mapping[str, Mapping[str, DataType]],
+    materialized_rows_by_table: Mapping[str, list[dict[str, object]] | None],
+    edge_indexes: dict[tuple[str, str, str, str], dict[object, Mapping[str, object]] | str],
+    require_row_data: bool,
+) -> tuple[dict[object, Mapping[str, object]] | None, str | None]:
+    target_types = col_types_by_table.get(rel.to_table)
+    if target_types is None:
+        return None, f"relationship target table '{rel.to_table}' is not yet materialized"
+    if rel.to_column not in target_types:
+        return (
+            None,
+            f"relationship target column '{rel.to_table}[{rel.to_column}]' is unavailable",
+        )
+    if not require_row_data:
+        return None, None
+    key_tuple = (rel.from_table, rel.from_column, rel.to_table, rel.to_column)
+    cached = edge_indexes.get(key_tuple)
+    if cached is not None:
+        if isinstance(cached, str):
+            return None, cached
+        return cached, None
+    target_rows = materialized_rows_by_table.get(rel.to_table)
+    if target_rows is None:
+        err = f"relationship target table '{rel.to_table}' has no row data"
+        edge_indexes[key_tuple] = err
+        return None, err
+    index: dict[object, Mapping[str, object]] = {}
+    for trow in target_rows:
+        raw_val = trow.get(rel.to_column)
+        norm = _lookup_key(raw_val)
+        if norm is None:
+            continue
+        if norm in index:
+            err = (
+                f"duplicate key {raw_val!r} in relationship target "
+                f"'{rel.to_table}[{rel.to_column}]'"
+            )
+            edge_indexes[key_tuple] = err
+            return None, err
+        index[norm] = trow
+    edge_indexes[key_tuple] = index
+    return index, None
+
+
+def _collect_col_refs(
     expr: SemanticExpr, table_name: str
-) -> tuple[set[str], str | None]:
-    """Collect same-table column dependencies or return an unsupported reason."""
-    refs: set[str] = set()
+) -> tuple[set[str], set[tuple[str, str]], str | None]:
+    """Collect same-table and cross-table column dependencies or return an unsupported reason."""
+    same_refs: set[str] = set()
+    cross_refs: set[tuple[str, str]] = set()
 
     def _walk(node: SemanticExpr) -> str | None:
         if isinstance(node, ColumnExpr):
             if node.table is not None and node.table != table_name:
-                return (
-                    f"cross-table column reference '{node.table}[{node.column}]' is not supported"
-                )
-            refs.add(node.column)
+                cross_refs.add((node.table, node.column))
+            else:
+                same_refs.add(node.column)
             return None
         if isinstance(node, SemanticLiteralExpr):
             return None
@@ -195,14 +335,27 @@ def _collect_same_table_col_refs(
         return f"unsupported expression node '{type(node).__name__}'"
 
     reason = _walk(expr)
-    return refs, reason
+    return same_refs, cross_refs, reason
 
 
-def _order_dimensions(tbl: TableIR) -> tuple[list[DimensionIR], list[tuple[DimensionIR, str]]]:
-    """Validate and topologically sort same-table calculated columns."""
+def _order_dimensions(
+    tbl: TableIR,
+    *,
+    rels_by_from: Mapping[str, list[RelationshipIR]],
+    col_types_by_table: Mapping[str, Mapping[str, DataType]],
+    materialized_rows_by_table: Mapping[str, list[dict[str, object]] | None],
+    edge_indexes: dict[tuple[str, str, str, str], dict[object, Mapping[str, object]] | str],
+    require_row_data: bool,
+) -> tuple[
+    list[DimensionIR],
+    list[tuple[DimensionIR, str]],
+    dict[str, tuple[set[str], dict[str, tuple[RelationshipIR, ...]]]],
+]:
+    """Validate and topologically sort calculated columns (including RELATED lookups)."""
     base_cols = {c.name for c in tbl.columns}
     dim_by_name: dict[str, DimensionIR] = {}
     deps_by_name: dict[str, set[str]] = {}
+    dim_meta: dict[str, tuple[set[str], dict[str, tuple[RelationshipIR, ...]]]] = {}
     skipped: dict[str, str] = {}
     ordered_candidates: list[DimensionIR] = []
 
@@ -218,18 +371,52 @@ def _order_dimensions(tbl: TableIR) -> tuple[list[DimensionIR], list[tuple[Dimen
 
     all_dim_names = set(dim_by_name)
     for dim in ordered_candidates:
-        refs, err = _collect_same_table_col_refs(dim.expr, tbl.name)
+        same_refs, cross_refs, err = _collect_col_refs(dim.expr, tbl.name)
         if err is not None:
             skipped[dim.name] = err
             continue
-        unknown = sorted(r for r in refs if r not in base_cols and r not in all_dim_names)
+        paths_by_target: dict[str, tuple[RelationshipIR, ...]] = {}
+        rel_error: str | None = None
+        for target_table, target_col in sorted(cross_refs):
+            path = paths_by_target.get(target_table)
+            if path is None:
+                path, rel_error = _resolve_related_path(tbl.name, target_table, rels_by_from)
+                if rel_error is not None or path is None:
+                    break
+                paths_by_target[target_table] = path
+                same_refs.add(path[0].from_column)
+                for edge in path:
+                    _, edge_err = _get_or_build_edge_index(
+                        edge,
+                        col_types_by_table=col_types_by_table,
+                        materialized_rows_by_table=materialized_rows_by_table,
+                        edge_indexes=edge_indexes,
+                        require_row_data=require_row_data,
+                    )
+                    if edge_err is not None:
+                        rel_error = edge_err
+                        break
+                if rel_error is not None:
+                    break
+            target_types = col_types_by_table.get(target_table)
+            if target_types is None:
+                rel_error = f"relationship target table '{target_table}' is not yet materialized"
+                break
+            if target_col not in target_types:
+                rel_error = f"unknown related column reference '{target_table}[{target_col}]'"
+                break
+        if rel_error is not None:
+            skipped[dim.name] = rel_error
+            continue
+        unknown = sorted(r for r in same_refs if r not in base_cols and r not in all_dim_names)
         if unknown:
             skipped[dim.name] = f"unknown column reference(s): {', '.join(unknown)}"
             continue
-        if dim.name in refs:
+        if dim.name in same_refs:
             skipped[dim.name] = "self-referential circular dependency"
             continue
-        deps_by_name[dim.name] = refs & all_dim_names
+        deps_by_name[dim.name] = same_refs & all_dim_names
+        dim_meta[dim.name] = (same_refs, paths_by_target)
 
     # Propagate skips through dependents.
     changed = True
@@ -265,7 +452,7 @@ def _order_dimensions(tbl: TableIR) -> tuple[list[DimensionIR], list[tuple[Dimen
         remaining = next_remaining
 
     skipped_list = [(dim, skipped[dim.name]) for dim in tbl.dimensions if dim.name in skipped]
-    return resolved, skipped_list
+    return resolved, skipped_list, dim_meta
 
 
 def _merge_types(types: list[DataType | None]) -> DataType | None:
@@ -285,6 +472,9 @@ def _merge_types(types: list[DataType | None]) -> DataType | None:
 def _infer_semantic_expr_type(
     expr: SemanticExpr,
     col_types: Mapping[str, DataType],
+    *,
+    table_name: str = "",
+    col_types_by_table: Mapping[str, Mapping[str, DataType]] | None = None,
 ) -> DataType | None:
     """Statically infer the canonical DataType of a row-level semantic expression."""
     if isinstance(expr, SemanticLiteralExpr):
@@ -299,33 +489,74 @@ def _infer_semantic_expr_type(
             return "float64"
         return "string"
     if isinstance(expr, ColumnExpr):
+        if expr.table is not None and expr.table != table_name and col_types_by_table is not None:
+            target_types = col_types_by_table.get(expr.table)
+            return target_types.get(expr.column) if target_types is not None else None
         return col_types.get(expr.column)
     if isinstance(expr, SemanticIsNullExpr):
         return "bool"
     if isinstance(expr, SemanticUnaryExpr):
         if expr.op == "not":
             return "bool"
-        op_type = _infer_semantic_expr_type(expr.operand, col_types)
+        op_type = _infer_semantic_expr_type(
+            expr.operand,
+            col_types,
+            table_name=table_name,
+            col_types_by_table=col_types_by_table,
+        )
         return op_type if op_type in _NUMERIC_RANK else "float64"
     if isinstance(expr, SemanticBinaryExpr):
         if expr.op in {"eq", "ne", "lt", "le", "gt", "ge", "and", "or"}:
             return "bool"
         if expr.op == "div":
             return "float64"
-        left_type = _infer_semantic_expr_type(expr.left, col_types)
-        right_type = _infer_semantic_expr_type(expr.right, col_types)
+        left_type = _infer_semantic_expr_type(
+            expr.left,
+            col_types,
+            table_name=table_name,
+            col_types_by_table=col_types_by_table,
+        )
+        right_type = _infer_semantic_expr_type(
+            expr.right,
+            col_types,
+            table_name=table_name,
+            col_types_by_table=col_types_by_table,
+        )
         return _merge_types([left_type, right_type])
     if isinstance(expr, DivideExpr):
         return "float64"
     if isinstance(expr, SemanticIfExpr):
-        then_type = _infer_semantic_expr_type(expr.then_expr, col_types)
-        else_type = _infer_semantic_expr_type(expr.else_expr, col_types)
+        then_type = _infer_semantic_expr_type(
+            expr.then_expr,
+            col_types,
+            table_name=table_name,
+            col_types_by_table=col_types_by_table,
+        )
+        else_type = _infer_semantic_expr_type(
+            expr.else_expr,
+            col_types,
+            table_name=table_name,
+            col_types_by_table=col_types_by_table,
+        )
         return _merge_types([then_type, else_type])
     if isinstance(expr, SwitchExpr):
         branch_types: list[DataType | None] = [
-            _infer_semantic_expr_type(c.result, col_types) for c in expr.cases
+            _infer_semantic_expr_type(
+                c.result,
+                col_types,
+                table_name=table_name,
+                col_types_by_table=col_types_by_table,
+            )
+            for c in expr.cases
         ]
-        branch_types.append(_infer_semantic_expr_type(expr.default, col_types))
+        branch_types.append(
+            _infer_semantic_expr_type(
+                expr.default,
+                col_types,
+                table_name=table_name,
+                col_types_by_table=col_types_by_table,
+            )
+        )
         return _merge_types(branch_types)
     if isinstance(expr, SemanticFuncExpr):
         if expr.func in {"upper", "lower", "trim", "concat"}:
@@ -388,17 +619,38 @@ def _check_finite_result(value: object) -> object:
     return value
 
 
-def _eval_row_expr(expr: SemanticExpr, row: Mapping[str, object]) -> object:
+def _eval_row_expr(
+    expr: SemanticExpr,
+    row: Mapping[str, object],
+    *,
+    table_name: str = "",
+    related_resolver: Callable[[str, str, Mapping[str, object]], object] | None = None,
+) -> object:
     """Evaluate a safe-subset row-level SemanticExpr against a single Python row."""
+
+    def _ev(node: SemanticExpr) -> object:
+        return _eval_row_expr(
+            node,
+            row,
+            table_name=table_name,
+            related_resolver=related_resolver,
+        )
+
     if isinstance(expr, SemanticLiteralExpr):
         return expr.value
     if isinstance(expr, ColumnExpr):
+        if expr.table is not None and expr.table != table_name:
+            if related_resolver is None:
+                raise ValueError(
+                    f"Cross-table column reference '{expr.table}[{expr.column}]' has no resolver"
+                )
+            return related_resolver(expr.table, expr.column, row)
         return row[expr.column]
     if isinstance(expr, SemanticIsNullExpr):
-        is_null = _eval_row_expr(expr.expr, row) is None
+        is_null = _ev(expr.expr) is None
         return (not is_null) if expr.negated else is_null
     if isinstance(expr, SemanticUnaryExpr):
-        val = _eval_row_expr(expr.operand, row)
+        val = _ev(expr.operand)
         if expr.op == "not":
             return not bool(val)
         if val is None:
@@ -408,8 +660,8 @@ def _eval_row_expr(expr: SemanticExpr, row: Mapping[str, object]) -> object:
         numeric: Any = val
         return _check_finite_result(-numeric)
     if isinstance(expr, SemanticBinaryExpr):
-        left = _eval_row_expr(expr.left, row)
-        right = _eval_row_expr(expr.right, row)
+        left = _ev(expr.left)
+        right = _ev(expr.right)
         op = expr.op
         if op == "and":
             return bool(left) and bool(right)
@@ -463,24 +715,24 @@ def _eval_row_expr(expr: SemanticExpr, row: Mapping[str, object]) -> object:
                 return None
             return _check_finite_result(lhs / rhs)
     if isinstance(expr, DivideExpr):
-        den = _eval_row_expr(expr.denominator, row)
+        den = _ev(expr.denominator)
         if den is None or (_is_number(den) and den == 0):
-            return _eval_row_expr(expr.alternate, row) if expr.alternate is not None else None
-        num = _eval_row_expr(expr.numerator, row)
+            return _ev(expr.alternate) if expr.alternate is not None else None
+        num = _ev(expr.numerator)
         if num is None:
             return None
         lhs, rhs = _promote_numeric_pair(num, den)
         return _check_finite_result(lhs / rhs)
     if isinstance(expr, SemanticIfExpr):
-        cond = _eval_row_expr(expr.condition, row)
-        return _eval_row_expr(expr.then_expr if bool(cond) else expr.else_expr, row)
+        cond = _ev(expr.condition)
+        return _ev(expr.then_expr if bool(cond) else expr.else_expr)
     if isinstance(expr, SwitchExpr):
         for case in expr.cases:
-            if bool(_eval_row_expr(case.condition, row)):
-                return _eval_row_expr(case.result, row)
-        return _eval_row_expr(expr.default, row)
+            if bool(_ev(case.condition)):
+                return _ev(case.result)
+        return _ev(expr.default)
     if isinstance(expr, SemanticFuncExpr):
-        vals = [_eval_row_expr(arg, row) for arg in expr.args]
+        vals = [_ev(arg) for arg in expr.args]
         if expr.func == "concat":
             if all(v is None for v in vals):
                 return None
@@ -700,6 +952,15 @@ def write_pbix_project(
     normalized = ensure_bundle_layers(bundle, data_dir_prefix="data")
 
     semantic_table_names = {t.name for t in normalized.ir.semantic.tables}
+    rels_by_from: dict[str, list[RelationshipIR]] = {}
+    for rel in normalized.ir.semantic.relationships:
+        rels_by_from.setdefault(rel.from_table, []).append(rel)
+    ordered_tables = _topo_sort_semantic_tables(
+        normalized.ir.semantic.tables, normalized.ir.semantic.relationships
+    )
+    col_types_by_table: dict[str, dict[str, DataType]] = {}
+    materialized_rows_by_table: dict[str, list[dict[str, object]] | None] = {}
+    edge_indexes: dict[tuple[str, str, str, str], dict[object, Mapping[str, object]] | str] = {}
     calc_col_specs: list[_CalcColSpec] = []
     partition_m_updates: list[tuple[str, str]] = []
     aux_m_expressions: list[tuple[str, str]] = []
@@ -708,7 +969,7 @@ def write_pbix_project(
     tz_warned: set[tuple[str, str]] = set()
     try:
         builder = builder_type(normalized.ir.name)
-        for tbl in normalized.ir.semantic.tables:
+        for tbl in ordered_tables:
             columns = [
                 {"name": c.name, "data_type": _PBIX_TYPE_MAP[c.data_type]} for c in tbl.columns
             ]
@@ -737,7 +998,14 @@ def write_pbix_project(
                         raw_row[name] = value
                     raw_rows.append(raw_row)
 
-            ordered_dims, skipped_dims = _order_dimensions(tbl)
+            ordered_dims, skipped_dims, dim_meta = _order_dimensions(
+                tbl,
+                rels_by_from=rels_by_from,
+                col_types_by_table=col_types_by_table,
+                materialized_rows_by_table=materialized_rows_by_table,
+                edge_indexes=edge_indexes,
+                require_row_data=bool(raw_rows),
+            )
             for dim, reason in skipped_dims:
                 _note(
                     make_diagnostic(
@@ -754,7 +1022,7 @@ def write_pbix_project(
             calc_col_names: list[str] = []
             failed_dims: set[str] = set()
             for dim in ordered_dims:
-                refs, _ = _collect_same_table_col_refs(dim.expr, tbl.name)
+                refs, paths_by_target = dim_meta[dim.name]
                 bad_refs = sorted(r for r in refs if r in failed_dims)
                 if bad_refs:
                     failed_dims.add(dim.name)
@@ -771,13 +1039,56 @@ def write_pbix_project(
                         diagnostics,
                     )
                     continue
+
+                def _resolve_related(
+                    target_table: str,
+                    target_col: str,
+                    current_row: Mapping[str, object],
+                    _paths: Mapping[str, tuple[RelationshipIR, ...]] = paths_by_target,
+                ) -> object:
+                    cur_row: Mapping[str, object] = current_row
+                    for edge in _paths[target_table]:
+                        fk_norm = _lookup_key(cur_row.get(edge.from_column))
+                        if fk_norm is None:
+                            return None
+                        edge_key = (
+                            edge.from_table,
+                            edge.from_column,
+                            edge.to_table,
+                            edge.to_column,
+                        )
+                        idx = edge_indexes.get(edge_key)
+                        if not isinstance(idx, dict):
+                            raise RuntimeError(
+                                f"Missing lookup index for relationship "
+                                f"'{edge.from_table}.{edge.from_column}' -> "
+                                f"'{edge.to_table}.{edge.to_column}'"
+                            )
+                        matched = idx.get(fk_norm)
+                        if matched is None:
+                            return None
+                        cur_row = matched
+                    return cur_row.get(target_col)
+
                 try:
-                    dax_expr = emit_dax(dim.expr, table_name=tbl.name)
-                    inferred = _infer_semantic_expr_type(dim.expr, col_types)
+                    dax_expr = emit_dax(dim.expr, table_name=tbl.name, in_row_context=True)
+                    inferred = _infer_semantic_expr_type(
+                        dim.expr,
+                        col_types,
+                        table_name=tbl.name,
+                        col_types_by_table=col_types_by_table,
+                    )
                     evaluated: list[object] = []
                     if raw_rows is not None:
                         for raw_row in raw_rows:
-                            evaluated.append(_eval_row_expr(dim.expr, raw_row))
+                            evaluated.append(
+                                _eval_row_expr(
+                                    dim.expr,
+                                    raw_row,
+                                    table_name=tbl.name,
+                                    related_resolver=_resolve_related,
+                                )
+                            )
                     dim_dtype = (
                         inferred if inferred is not None else _infer_type_from_values(evaluated)
                     )
@@ -811,6 +1122,9 @@ def write_pbix_project(
                         amo_type=_AMO_TYPE_MAP[dim_dtype],
                     )
                 )
+
+            col_types_by_table[tbl.name] = col_types
+            materialized_rows_by_table[tbl.name] = raw_rows
 
             rows: list[dict[str, object]] | None = None
             if raw_rows is not None:
