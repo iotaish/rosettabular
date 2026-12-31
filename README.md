@@ -100,11 +100,11 @@ Added in `v0.5.0`. Roundtrips live Excel formulas through the canonical IR so ge
 1. **Structured references**: `Table[Column]` (column range) and `Table[@Column]` / `[@Column]` / `Table[[#This Row],[Column]]` (row reference). `#All` specifiers, A1-style references, and named ranges are rejected.
 1. **Aggregate context** (`Summary` sheet value cells -> `SemanticIR` measures):
    - `SUM`, `AVERAGE`, `MIN`, `MAX`, `COUNT`, and `COUNTA(Table[Column])` -> `AggExpr` (`COUNT` and `COUNTA` share IR `count`; writing chooses `COUNT` for numeric/date columns and `COUNTA` for string/bool).
-   - `SUMIFS(sum_col, crit_col, crit, ...)` -> `FilteredExpr(AggExpr(sum, ...), filters)` with literal or operator-prefixed string criteria (e.g. `">=100"`).
+   - `SUMIFS(sum_col, crit_col, crit, ...)` and `AVERAGEIFS(avg_col, crit_col, crit, ...)` -> `FilteredExpr(AggExpr(sum | avg, ...), filters)` with literal or operator-prefixed string criteria (e.g. `">=100"`).
    - `COUNTIFS(crit_col, crit, ...)` -> `FilteredExpr(AggExpr(count, None), filters)`.
-   - `IF`, `+ - * /`, `= <> < <= > >=`, parentheses, and scalar literals.
-1. **Row context** (calculated table columns -> `EtlIR` `AddColumnStep`): `IF`, arithmetic, comparisons, parentheses, literals, and same-row references. Emitted as fully qualified `Table[[#This Row],[Column]]` for Excel and LibreOffice compatibility.
-1. **Write behavior**: Data sheets are real Excel Tables (`ListObject`, `TableStyleMedium9`). Supported `Summary` measures emit live formulas (e.g. `=SUM(sales[amount])`); unsupported expressions (`DivideExpr`, `DISTINCTCOUNT`, measure references, `AND`/`OR`, etc.) fall back to DuckDB/Malloy-evaluated static values with an `EXCEL_MEASURE_STATIC_FALLBACK` diagnostic.
+   - `IF`, `AND`, `OR`, `NOT`, `ISBLANK`, `+ - * /`, `= <> < <= > >=`, parentheses, and scalar literals.
+1. **Row context** (calculated table columns -> `EtlIR` `AddColumnStep`): `IF`, `AND`, `OR`, `NOT`, `ISBLANK`, `UPPER`, `LOWER`, `TRIM`, `CONCATENATE`, `YEAR`, `MONTH`, `DAY`, arithmetic, comparisons, parentheses, literals, and same-row references. Emitted as fully qualified `Table[[#This Row],[Column]]` for Excel and LibreOffice compatibility.
+1. **Write behavior**: Data sheets are real Excel Tables (`ListObject`, `TableStyleMedium9`). Supported `Summary` measures emit live formulas (e.g. `=SUM(sales[amount])`); unsupported expressions (`DivideExpr`, `DISTINCTCOUNT`, measure references, etc.) fall back to DuckDB/Malloy-evaluated static values with an `EXCEL_MEASURE_STATIC_FALLBACK` diagnostic.
 1. **Read behavior**: Table columns where every data cell shares the same formula are imported as `AddColumnStep` and excluded from the data DataFrame. Live `Summary` formulas become measures; static-only fallback cells are skipped. Unparseable or mixed formulas emit warning diagnostics without aborting the load.
 
 ## 5. Installation & Setup

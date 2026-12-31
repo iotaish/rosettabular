@@ -100,12 +100,12 @@ v0.5.0 で追加。Excel のライブ数式を IR 経由で往復させ、Excel 
 1. **構造化参照**: `Table[Column]`（列全体）、`Table[@Column]` / `[@Column]` / `Table[[#This Row],[Column]]`（この行）。`#All` 等の項目指定子・A1 形式参照・名前付き範囲は対象外。テーブル名・コラム名はエスケープ不要な安全な文字集合に限定する。
 1. **集計コンテキスト**（`Summary` シートの値セルなど）→ `SemanticIR` のメジャー:
    - `SUM` / `AVERAGE` / `MIN` / `MAX` / `COUNT` / `COUNTA(Table[Column])` → `AggExpr`（`COUNT` と `COUNTA` は IR の非 NULL カウント `count` に統合して読込み、書込時は列型が数値・日付なら `COUNT`、文字列・真偽値なら `COUNTA` を出力する）
-   - `SUMIFS(合計列, 条件列, 条件, ...)` → `FilteredExpr(AggExpr(sum, ...), filters)`（DAX の `CALCULATE`/`KEEPFILTERS` と同じフィルタ表現）。条件はリテラルまたは `">=100"` 形式の演算子付き文字列のみ
+   - `SUMIFS(合計列, 条件列, 条件, ...)` / `AVERAGEIFS(平均列, 条件列, 条件, ...)` → `FilteredExpr(AggExpr(sum | avg, ...), filters)`（DAX の `CALCULATE`/`KEEPFILTERS` と同じフィルタ表現）。条件はリテラルまたは `">=100"` 形式の演算子付き文字列のみ
    - `COUNTIFS(条件列, 条件, ...)` → `FilteredExpr(AggExpr(count, None), filters)`
-   - `IF(条件, 真, 偽)`（偽省略時は `FALSE`）、四則演算 `+ - * /`、比較 `= <> < <= > >=`、括弧、数値・文字列・真偽値リテラル → 既存の `SemanticExpr` ノード
+   - `IF(条件, 真, 偽)`（偽省略時は `FALSE`）、`AND`、`OR`、`NOT`、`ISBLANK`、四則演算 `+ - * /`、比較 `= <> < <= > >=`、括弧、数値・文字列・真偽値リテラル → 既存の `SemanticExpr` ノード
    - 集計関数でラップされていない裸の列参照（暗黙的交差）は対象外
-1. **この行コンテキスト**（テーブル内の計算列）→ `EtlIR` の `AddColumnStep` 式: `IF`・四則演算・比較・括弧・リテラル・この行参照のみ。書込時は Excel と LibreOffice の双方が解釈できる完全修飾形式 `Table[[#This Row],[Column]]` で出力する。
-1. **書込側の挙動**: データシートを実 Excel テーブル（ListObject、`TableStyleMedium9`）として定義し、構造化参照が解決できるようにする。`Summary` シートのメジャーはサブセット内ならライブ数式（例: `=SUM(sales[amount])`）で出力し、対象外（`DIVIDE` 由来の `DivideExpr`、`DISTINCTCOUNT`、メジャー参照、`AND`/`OR` 等）は Malloy/DuckDB で計算した静的値にフォールバックし `EXCEL_MEASURE_STATIC_FALLBACK` の注記を残す（`write_excel_project(..., diagnostics=list)` で収集可能。未指定時は Python の warning）。ETL の `AddColumnStep` は計算列の数式セルとして出力する。
+1. **この行コンテキスト**（テーブル内の計算列）→ `EtlIR` の `AddColumnStep` 式: `IF`・`AND`・`OR`・`NOT`・`ISBLANK`・`UPPER`・`LOWER`・`TRIM`・`CONCATENATE`・`YEAR`・`MONTH`・`DAY`・四則演算・比較・括弧・リテラル・この行参照。書込時は Excel と LibreOffice の双方が解釈できる完全修飾形式 `Table[[#This Row],[Column]]` で出力する。
+1. **書込側の挙動**: データシートを実 Excel テーブル（ListObject、`TableStyleMedium9`）として定義し、構造化参照が解決できるようにする。`Summary` シートのメジャーはサブセット内ならライブ数式（例: `=SUM(sales[amount])`）で出力し、対象外（`DIVIDE` 由来の `DivideExpr`、`DISTINCTCOUNT`、メジャー参照等）は Malloy/DuckDB で計算した静的値にフォールバックし `EXCEL_MEASURE_STATIC_FALLBACK` の注記を残す（`write_excel_project(..., diagnostics=list)` で収集可能。未指定時は Python の warning）。ETL の `AddColumnStep` は計算列の数式セルとして出力する。
 1. **読込側の挙動**: 実 Excel テーブル内の全データセルが同一数式である列を計算列として `AddColumnStep` に取込み、データ DataFrame からは除外する。`Summary` シートの数式セルをメジャーとして取込む。解析不能な数式・混在列・テーブル外の数式セルは warning 診断を収集してスキップし、読込自体は失敗させない。静的値のみの `Summary` セル（フォールバック値）は IR に再取込みしない。数式を持たないファイルの読込挙動は従来と同一。
 
 ## 5. セットアップ
