@@ -1653,3 +1653,52 @@ def test_ir_validators_and_boundary_rejections() -> None:
             emit_m(bad_ir)
         with pytest.raises(EmitError):
             emit_polars(bad_ir)
+
+
+def test_m_hash_table_literal_and_type_forms() -> None:
+    list_src = 'let\n    Source = #table({"a", "b"}, {{1, "x"}, {2, null}})\nin\n    Source\n'
+    ir1 = parse_m(list_src, source_name="ht1.m")
+    step1 = ir1.pipelines[0].steps[0]
+    assert isinstance(step1, LiteralTableStep)
+    assert step1.columns == ("a", "b")
+    assert step1.rows == ((1, "x"), (2, None))
+
+    empty_typed_src = (
+        "let\n"
+        "    Source = #table(type table [id = Int64.Type, x = Number.Type], {})\n"
+        "in\n"
+        "    Source\n"
+    )
+    ir2 = parse_m(empty_typed_src, source_name="ht2.m")
+    step2 = ir2.pipelines[0].steps[0]
+    assert isinstance(step2, LiteralTableStep)
+    assert step2.columns == ("id", "x")
+    assert step2.rows == ()
+
+    quoted_col_src = (
+        "let\n"
+        '    Source = #table(type table [#"Unit Price" = type number], {{12.5}})\n'
+        "in\n"
+        "    Source\n"
+    )
+    ir3 = parse_m(quoted_col_src, source_name="ht3.m")
+    step3 = ir3.pipelines[0].steps[0]
+    assert isinstance(step3, LiteralTableStep)
+    assert step3.columns == ("Unit Price",)
+    assert step3.rows == ((12.5,),)
+
+    with pytest.raises(UnsupportedSemanticsError) as exc_bad_cols:
+        parse_m("let\n    Source = #table(bad_cols, {{1}})\nin\n    Source\n")
+    assert exc_bad_cols.value.diagnostic.code == "M_UNSUPPORTED_HASH_TABLE"
+
+    with pytest.raises(UnsupportedSemanticsError) as exc_bad_rows:
+        parse_m('let\n    Source = #table({"a"}, bad_rows)\nin\n    Source\n')
+    assert exc_bad_rows.value.diagnostic.code == "M_UNSUPPORTED_HASH_TABLE"
+
+    with pytest.raises(ParseError) as exc_dup:
+        parse_m('let\n    Source = #table({"a", "a"}, {{1, 2}})\nin\n    Source\n')
+    assert exc_dup.value.diagnostic.code == "M_DUPLICATE_COLUMN"
+
+    with pytest.raises(UnsupportedSemanticsError) as exc_wide:
+        parse_m('let\n    Source = #table({"a"}, {{1, 2}})\nin\n    Source\n')
+    assert exc_wide.value.diagnostic.code == "M_UNSUPPORTED_FROM_ROWS"
