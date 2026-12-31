@@ -11,7 +11,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - English `README.md` with PyPI / Python / CI / MIT badges, Japanese `README.ja.md`, and `CHANGELOG.md`.
 - Python 3.13 and 3.14 support in CI matrix and package classifiers.
-- `.pbix` embedding for same-table calculated columns (`DimensionIR`, materialized in dependency order and re-stamped as `Type = 2` DAX columns) and explicit ETL M partition queries (`Partition.QueryDefinition` via `emit_m`, with auxiliary pipelines stored in the model `Expression` table and `PBIX_AUXILIARY_M_EMBEDDED_AS_EXPRESSION` warning).
+- `.pbix` embedding for calculated columns (`DimensionIR`, including single-hop and multi-hop cross-table `RELATED(...)` lookups along unique many-to-one paths, materialized in table/column dependency order and re-stamped as `Type = 2` DAX columns) and explicit ETL M partition queries (`Partition.QueryDefinition` via `emit_m`, with auxiliary pipelines stored in the model `Expression` table, `PBIX_AUXILIARY_M_EMBEDDED_AS_EXPRESSION` warning, and symmetric read/audit support via `m_parameters` excluding `IsParameterQuery` scalar parameters).
+- Power Query M `#table(...)` literal table parsing (both column-list and `type table [...]` schema forms).
+
+### Fixed
+
+- Self-table qualified `ColumnExpr(table=table_name, ...)` now emits `table[column]` instead of invalid `RELATED(table[column])` in DAX row context.
+- Rounded sub-microsecond residual nanoseconds when converting pandas `Timestamp` values in `.pbix` import, eliminating `UserWarning: Discarding nonzero nanoseconds in conversion`.
 
 ## [0.5.0] - 2026-12-21
 
