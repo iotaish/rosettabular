@@ -604,3 +604,56 @@ def test_audit_pbixray_m_parameters_queries_and_scalar_skip() -> None:
     etl_items = {item.name: item.supported for item in report.items if item.category == "etl"}
     assert etl_items == {"sales": True, "helper_query": True}
     assert report.summary.coverage_ratio == 1.0
+
+
+def test_audit_excel_expanded_formulas_supported(tmp_path: Path) -> None:
+    import datetime as dt
+
+    import openpyxl
+    from openpyxl.worksheet.table import Table, TableStyleInfo
+
+    xlsx_path = tmp_path / "expanded_audit.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws.title = "sales"
+    ws.append(["id", "region", "order_date", "amount", "reg_up", "yr", "tag", "ok_flag"])
+    ws.append([1, "east", dt.date(2026, 5, 1), 120.0, None, None, None, None])
+    ws.append([2, "west", dt.date(2025, 8, 9), 50.0, None, None, None, None])
+    for r in (2, 3):
+        ws.cell(row=r, column=5, value="=UPPER([@region])")
+        ws.cell(row=r, column=6, value="=YEAR([@order_date])")
+        ws.cell(row=r, column=7, value='=CONCATENATE([@region], "-", "X")')
+        ws.cell(
+            row=r,
+            column=8,
+            value="=AND(OR([@amount]>=100, NOT(ISBLANK([@id]))), [@amount]>0)",
+        )
+    tbl = Table(displayName="sales", ref="A1:H3")
+    tbl.tableStyleInfo = TableStyleInfo(name="TableStyleMedium9", showRowStripes=True)
+    ws.add_table(tbl)
+
+    sum_ws = wb.create_sheet("Summary")
+    sum_ws.append(["table", "measure", "value"])
+    sum_ws.append(["sales", "east_avg", '=AVERAGEIFS(sales[amount], sales[region], "east")'])
+    sum_ws.append(
+        [
+            "sales",
+            "logic_check",
+            "=IF(AND(SUM(sales[amount])>100, NOT(ISBLANK(COUNT(sales[id])))), 1, 0)",
+        ]
+    )
+    wb.save(xlsx_path)
+    wb.close()
+
+    report = audit_project(xlsx_path)
+    assert report.format == "excel"
+    assert report.summary.unsupported == 0, report
+    assert report.summary.coverage_ratio == 1.0
+    names = {(item.category, item.name) for item in report.items}
+    assert ("etl", "sales.reg_up") in names
+    assert ("etl", "sales.yr") in names
+    assert ("etl", "sales.tag") in names
+    assert ("etl", "sales.ok_flag") in names
+    assert ("measure", "sales.east_avg") in names
+    assert ("measure", "sales.logic_check") in names

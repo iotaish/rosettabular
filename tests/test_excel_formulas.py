@@ -987,3 +987,380 @@ def test_excel_cross_table_count_defaults_to_counta() -> None:
         valid_tables={"sales", "products"},
     )
     assert emitted == "=COUNTA(products[id])"
+
+
+_EXPANDED_AGGREGATE_CASES = [
+    '=AVERAGEIFS(sales[amount], sales[region], "East")',
+    '=AVERAGEIFS(sales[amount], sales[region], "East", sales[amount], ">=100")',
+    "=AVERAGEIFS(sales[amount], sales[delta], -5)",
+    '=IF(AND(SUM(sales[amount])>=100, COUNT(sales[order_id])>0, MIN(sales[amount])>=0), "OK", "NO")',
+    '=IF(OR(SUM(sales[amount])>500, MAX(sales[amount])>200, NOT(SUM(sales[amount])=0)), "BIG", "STD")',
+    "=IF(ISBLANK(SUM(sales[amount])), 0, SUM(sales[amount]))",
+    "=IF(NOT(ISBLANK(SUM(sales[amount]))), SUM(sales[amount]), 0)",
+]
+
+_EXPANDED_ROW_CASES = [
+    '=IF(AND([@amount]>=100, [@quantity]>1, [@region]="East"), "VIP", "STD")',
+    '=IF(OR([@amount]>200, [@quantity]>5, NOT([@region]="West")), "A", "B")',
+    '=IF(ISBLANK([@order_id]), "MISSING", "OK")',
+    '=IF(NOT(ISBLANK([@order_id])), "PRESENT", "NONE")',
+    "=UPPER(TRIM([@region]))",
+    "=LOWER(TRIM([@region]))",
+    '=CONCATENATE(UPPER(TRIM([@region])), "-", "ITEM")',
+    "=YEAR([@order_date])",
+    "=MONTH([@order_date])",
+    "=DAY([@order_date])",
+]
+
+
+@pytest.mark.parametrize("formula", _EXPANDED_AGGREGATE_CASES)
+def test_expanded_aggregate_formula_idempotency(formula: str) -> None:
+    column_types: dict[str, DataType] = {
+        "order_id": "int64",
+        "region": "string",
+        "amount": "float64",
+        "delta": "int64",
+    }
+    expr = parse_excel_aggregate_formula(formula, table_name="sales")
+    emitted = emit_excel_aggregate_formula(
+        expr, table_name="sales", column_types=column_types, valid_tables={"sales"}
+    )
+    reparsed = parse_excel_aggregate_formula(emitted, table_name="sales")
+    assert reparsed == expr
+    assert (
+        emit_excel_aggregate_formula(
+            reparsed, table_name="sales", column_types=column_types, valid_tables={"sales"}
+        )
+        == emitted
+    )
+
+
+@pytest.mark.parametrize("formula", _EXPANDED_ROW_CASES)
+def test_expanded_row_formula_idempotency(formula: str) -> None:
+    known = {"order_id", "region", "quantity", "amount", "order_date"}
+    expr = parse_excel_row_formula(formula, table_name="sales", known_columns=known)
+    emitted = emit_excel_row_formula(expr, table_name="sales")
+    reparsed = parse_excel_row_formula(emitted, table_name="sales", known_columns=known)
+    assert reparsed == expr
+    assert emit_excel_row_formula(reparsed, table_name="sales") == emitted
+
+
+def test_expanded_formula_guards_arity_cross_table_and_depth() -> None:
+    from rosettabular.ir import FuncCallExpr, IsNullExpr, SemanticIsNullExpr
+
+    # NOT(ISBLANK(...)) collapses into negated IsNullExpr / SemanticIsNullExpr.
+    agg_not_blank = parse_excel_aggregate_formula(
+        "=NOT(ISBLANK(SUM(sales[amount])))", table_name="sales"
+    )
+    assert isinstance(agg_not_blank, SemanticIsNullExpr)
+    assert agg_not_blank.negated is True
+
+    row_not_blank = parse_excel_row_formula(
+        "=NOT(ISBLANK([@order_id]))", table_name="sales", known_columns={"order_id"}
+    )
+    assert isinstance(row_not_blank, IsNullExpr)
+    assert row_not_blank.negated is True
+
+    # AVERAGEIFS rejects cross-table filters and ranges on both parser and emitter.
+    with pytest.raises(UnsupportedSemanticsError) as exc_avg_p:
+        parse_excel_aggregate_formula(
+            '=AVERAGEIFS(sales[amount], products[category], "Books")', table_name="sales"
+        )
+    assert exc_avg_p.value.diagnostic.code == "EXCEL_FORMULA_CROSS_TABLE_FILTER"
+
+    with pytest.raises(UnsupportedSemanticsError) as exc_avg_p2:
+        parse_excel_aggregate_formula(
+            '=AVERAGEIFS(products[unit_cost], products[category], "Books")', table_name="sales"
+        )
+    assert exc_avg_p2.value.diagnostic.code == "EXCEL_FORMULA_CROSS_TABLE_FILTER"
+
+    cross_avg = FilteredExpr(
+        expr=AggExpr(func="avg", column=ColumnExpr(column="unit_cost", table="products")),
+        filters=(
+            SemanticBinaryExpr(
+                op="eq",
+                left=ColumnExpr(column="region"),
+                right=SemanticLiteralExpr(value="East"),
+            ),
+        ),
+    )
+    with pytest.raises(UnsupportedSemanticsError) as exc_avg_e:
+        emit_excel_aggregate_formula(cross_avg, table_name="sales")
+    assert exc_avg_e.value.diagnostic.code == "EXCEL_EMIT_CROSS_TABLE_FILTER"
+
+    # Arity errors on parser.
+    for bad_agg in [
+        "=IF(TRUE)",
+        "=IF(TRUE, 1, 2, 3)",
+        "=AND(TRUE)",
+        "=OR()",
+        "=NOT()",
+        "=NOT(TRUE, FALSE)",
+        "=ISBLANK()",
+    ]:
+        with pytest.raises(ParseError) as exc_arity:
+            parse_excel_aggregate_formula(bad_agg, table_name="sales")
+        assert exc_arity.value.diagnostic.code == "EXCEL_FORMULA_INVALID_ARITY"
+
+    for bad_row in [
+        "=UPPER()",
+        "=LOWER([@region], [@region])",
+        "=CONCATENATE()",
+        "=YEAR([@order_date], 1)",
+    ]:
+        with pytest.raises(ParseError) as exc_row_arity:
+            parse_excel_row_formula(
+                bad_row, table_name="sales", known_columns={"region", "order_date"}
+            )
+        assert exc_row_arity.value.diagnostic.code == "EXCEL_FORMULA_INVALID_ARITY"
+
+    # Arity errors on emitter.
+    with pytest.raises(UnsupportedSemanticsError) as exc_emit_concat:
+        emit_excel_row_formula(
+            FuncCallExpr.model_construct(kind="func_call", func="concat", args=()),
+            table_name="sales",
+        )
+    assert exc_emit_concat.value.diagnostic.code == "EXCEL_EMIT_INVALID_ARITY"
+
+    with pytest.raises(UnsupportedSemanticsError) as exc_emit_upper:
+        emit_excel_row_formula(
+            FuncCallExpr(
+                func="upper",
+                args=(ColumnRefExpr(name="region"), ColumnRefExpr(name="region")),
+            ),
+            table_name="sales",
+        )
+    assert exc_emit_upper.value.diagnostic.code == "EXCEL_EMIT_INVALID_ARITY"
+
+    # Depth guard rejects excessively nested formulas.
+    deep = "(" * 90 + "1" + ")" * 90
+    with pytest.raises(ParseError) as exc_deep_agg:
+        parse_excel_aggregate_formula(f"={deep}", table_name="sales")
+    assert exc_deep_agg.value.diagnostic.code == "EXCEL_FORMULA_EXPRESSION_TOO_DEEP"
+
+    with pytest.raises(ParseError) as exc_deep_row:
+        parse_excel_row_formula(f"={deep}", table_name="sales")
+    assert exc_deep_row.value.diagnostic.code == "EXCEL_FORMULA_EXPRESSION_TOO_DEEP"
+
+
+@pytest.mark.skipif(shutil.which("soffice") is None, reason="LibreOffice not available")
+def test_libreoffice_recalculates_expanded_formulas(tmp_path: Path) -> None:
+    """Roundtrip and recalculate AVERAGEIFS, logic, ISBLANK, string, and date formulas in Calc."""
+    import datetime as dt
+
+    from rosettabular.ir import FuncCallExpr, IsNullExpr
+
+    sales_df = pl.DataFrame(
+        {
+            "order_id": pl.Series([101, None, 103, 104], dtype=pl.Int64),
+            "region": [" east ", "West", "EAST", "East"],
+            "order_date": [
+                dt.date(2025, 3, 15),
+                dt.date(2026, 7, 22),
+                dt.date(2026, 11, 5),
+                dt.date(2025, 1, 9),
+            ],
+            "amount": [120.0, 50.0, 180.0, 60.0],
+        }
+    )
+    etl_ir = EtlIR(
+        pipelines=(
+            EtlPipeline(
+                name="sales",
+                steps=(
+                    SourceStep(op="source", format="parquet", path="data/sales.parquet"),
+                    AddColumnStep(
+                        op="add_column",
+                        name="flag_vip",
+                        expr=IfExpr(
+                            condition=BinaryExpr(
+                                op="and",
+                                left=BinaryExpr(
+                                    op="ge",
+                                    left=ColumnRefExpr(name="amount"),
+                                    right=LiteralExpr(value=100),
+                                ),
+                                right=IsNullExpr(
+                                    expr=ColumnRefExpr(name="order_id"),
+                                    negated=True,
+                                ),
+                            ),
+                            then_expr=LiteralExpr(value="VIP"),
+                            else_expr=LiteralExpr(value="STD"),
+                        ),
+                    ),
+                    AddColumnStep(
+                        op="add_column",
+                        name="reg_tag",
+                        expr=FuncCallExpr(
+                            func="concat",
+                            args=(
+                                FuncCallExpr(
+                                    func="upper",
+                                    args=(
+                                        FuncCallExpr(
+                                            func="trim", args=(ColumnRefExpr(name="region"),)
+                                        ),
+                                    ),
+                                ),
+                                LiteralExpr(value="_"),
+                                FuncCallExpr(
+                                    func="lower",
+                                    args=(
+                                        FuncCallExpr(
+                                            func="trim", args=(ColumnRefExpr(name="region"),)
+                                        ),
+                                    ),
+                                ),
+                            ),
+                        ),
+                    ),
+                    AddColumnStep(
+                        op="add_column",
+                        name="is_missing",
+                        expr=IsNullExpr(expr=ColumnRefExpr(name="order_id")),
+                    ),
+                    AddColumnStep(
+                        op="add_column",
+                        name="yr",
+                        expr=FuncCallExpr(func="year", args=(ColumnRefExpr(name="order_date"),)),
+                    ),
+                    AddColumnStep(
+                        op="add_column",
+                        name="mo",
+                        expr=FuncCallExpr(func="month", args=(ColumnRefExpr(name="order_date"),)),
+                    ),
+                    AddColumnStep(
+                        op="add_column",
+                        name="dy",
+                        expr=FuncCallExpr(func="day", args=(ColumnRefExpr(name="order_date"),)),
+                    ),
+                    AddColumnStep(
+                        op="add_column",
+                        name="either_big",
+                        expr=BinaryExpr(
+                            op="or",
+                            left=BinaryExpr(
+                                op="ge",
+                                left=ColumnRefExpr(name="amount"),
+                                right=LiteralExpr(value=150),
+                            ),
+                            right=IsNullExpr(expr=ColumnRefExpr(name="order_id")),
+                        ),
+                    ),
+                ),
+            ),
+        )
+    )
+    semantic_ir = SemanticIR(
+        tables=(
+            TableIR(
+                name="sales",
+                source_path="data/sales.parquet",
+                columns=(
+                    ColumnIR(name="order_id", data_type="int64"),
+                    ColumnIR(name="region", data_type="string"),
+                    ColumnIR(name="order_date", data_type="date"),
+                    ColumnIR(name="amount", data_type="float64"),
+                ),
+                measures=(
+                    MeasureIR(
+                        name="east_avg",
+                        expr=FilteredExpr(
+                            expr=AggExpr(func="avg", column=ColumnExpr(column="amount")),
+                            filters=(
+                                SemanticBinaryExpr(
+                                    op="eq",
+                                    left=ColumnExpr(column="region"),
+                                    right=SemanticLiteralExpr(value="East"),
+                                ),
+                            ),
+                        ),
+                    ),
+                    MeasureIR(
+                        name="check_range",
+                        expr=SemanticIfExpr(
+                            condition=SemanticBinaryExpr(
+                                op="and",
+                                left=SemanticBinaryExpr(
+                                    op="ge",
+                                    left=AggExpr(func="sum", column=ColumnExpr(column="amount")),
+                                    right=SemanticLiteralExpr(value=400),
+                                ),
+                                right=SemanticBinaryExpr(
+                                    op="gt",
+                                    left=AggExpr(
+                                        func="count", column=ColumnExpr(column="order_id")
+                                    ),
+                                    right=SemanticLiteralExpr(value=2),
+                                ),
+                            ),
+                            then_expr=SemanticLiteralExpr(value="OK"),
+                            else_expr=SemanticLiteralExpr(value="LOW"),
+                        ),
+                    ),
+                ),
+            ),
+        )
+    )
+    bundle = ProjectBundle(
+        ir=ProjectIR(name="expanded_calc", etl=etl_ir, semantic=semantic_ir),
+        data_tables={"sales": sales_df},
+    )
+    xlsx_path = tmp_path / "expanded.xlsx"
+    notes: list[Diagnostic] = []
+    write_excel_project(bundle, xlsx_path, diagnostics=notes)
+    assert notes == []
+
+    # Roundtrip through read_excel_project preserves all formulas structurally
+    # (Excel serializes whole floats as ints and dates as datetimes on reload).
+    loaded = read_excel_project(xlsx_path)
+    assert loaded.ir.diagnostics == ()
+    assert loaded.ir.semantic.tables[0].measures == bundle.ir.semantic.tables[0].measures
+    assert loaded.ir.etl == bundle.ir.etl
+
+    out_dir = tmp_path / "recalc_expanded"
+    out_dir.mkdir()
+    proc = subprocess.run(
+        [
+            "soffice",
+            "--headless",
+            "--norestore",
+            "--convert-to",
+            "xlsx",
+            "--outdir",
+            str(out_dir),
+            str(xlsx_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=180,
+    )
+    assert proc.returncode == 0, proc.stderr
+    wb = openpyxl.load_workbook(out_dir / "expanded.xlsx", data_only=True)
+    try:
+        summary = {
+            (row[0], row[1]): row[2] for row in wb["Summary"].iter_rows(min_row=2, values_only=True)
+        }
+        ws = wb["sales"]
+        headers = [ws.cell(row=1, column=c).value for c in range(1, ws.max_column + 1)]
+        rows = [
+            {
+                str(headers[c - 1]): ws.cell(row=r, column=c).value
+                for c in range(1, ws.max_column + 1)
+            }
+            for r in range(2, 6)
+        ]
+    finally:
+        wb.close()
+
+    assert summary[("sales", "east_avg")] == pytest.approx((180.0 + 60.0) / 2)
+    assert summary[("sales", "check_range")] == "OK"
+    assert [r["flag_vip"] for r in rows] == ["VIP", "STD", "VIP", "STD"]
+    assert [r["reg_tag"] for r in rows] == ["EAST_east", "WEST_west", "EAST_east", "EAST_east"]
+    assert [r["is_missing"] for r in rows] == [False, True, False, False]
+    assert [r["yr"] for r in rows] == [2025, 2026, 2026, 2025]
+    assert [r["mo"] for r in rows] == [3, 7, 11, 1]
+    assert [r["dy"] for r in rows] == [15, 22, 5, 9]
+    assert [r["either_big"] for r in rows] == [False, True, True, False]

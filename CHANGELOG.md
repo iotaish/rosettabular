@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Python 3.13 and 3.14 support in CI matrix and package classifiers.
 - `.pbix` embedding for calculated columns (`DimensionIR`, including single-hop and multi-hop cross-table `RELATED(...)` lookups along unique many-to-one paths, materialized in table/column dependency order and re-stamped as `Type = 2` DAX columns) and explicit ETL M partition queries (`Partition.QueryDefinition` via `emit_m`, with auxiliary pipelines stored in the model `Expression` table, `PBIX_AUXILIARY_M_EMBEDDED_AS_EXPRESSION` warning, and symmetric read/audit support via `m_parameters` excluding `IsParameterQuery` scalar parameters).
 - Power Query M `#table(...)` literal table parsing (both column-list and `type table [...]` schema forms).
+- Excel formula safe-subset expansion: `AVERAGEIFS`, `AND`, `OR`, `NOT`, `ISBLANK` (with `NOT(ISBLANK(...))` negation folding) in both aggregate and row contexts, row scalar functions `UPPER`, `LOWER`, `TRIM`, `CONCATENATE`, `YEAR`, `MONTH`, `DAY`, arity validation (`EXCEL_FORMULA_INVALID_ARITY` / `EXCEL_EMIT_INVALID_ARITY`), and expression nesting depth guards (`EXCEL_FORMULA_EXPRESSION_TOO_DEEP`).
 
 ### Fixed
 

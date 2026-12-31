@@ -23,7 +23,10 @@ from rosettabular.ir.etl_ir import (
     ColumnRefExpr,
     DataType,
     EtlExpr,
+    EtlFuncName,
+    FuncCallExpr,
     IfExpr,
+    IsNullExpr,
     LiteralExpr,
     LiteralValue,
     UnaryExpr,
@@ -35,6 +38,7 @@ from rosettabular.ir.semantic_ir import (
     SemanticBinaryExpr,
     SemanticExpr,
     SemanticIfExpr,
+    SemanticIsNullExpr,
     SemanticLiteralExpr,
     SemanticUnaryExpr,
 )
@@ -48,6 +52,16 @@ _AGG_EMIT: dict[str, str] = {
     "avg": "AVERAGE",
     "min": "MIN",
     "max": "MAX",
+}
+
+_ETL_FUNC_EMIT: dict[EtlFuncName, str] = {
+    "upper": "UPPER",
+    "lower": "LOWER",
+    "trim": "TRIM",
+    "concat": "CONCATENATE",
+    "year": "YEAR",
+    "month": "MONTH",
+    "day": "DAY",
 }
 
 # Column types where Excel COUNT (numeric-only) coincides with the IR non-null
@@ -214,6 +228,11 @@ def _emit_sem_expr(
     if isinstance(expr, FilteredExpr):
         return _emit_filtered(expr, table_name, column_types, valid_tables)
     if isinstance(expr, SemanticBinaryExpr):
+        if expr.op in {"and", "or"}:
+            fn = "AND" if expr.op == "and" else "OR"
+            left = _emit_sem_expr(expr.left, table_name, column_types, valid_tables)
+            right = _emit_sem_expr(expr.right, table_name, column_types, valid_tables)
+            return f"{fn}({left}, {right})"
         if expr.op not in _DEFINED_OPS:
             raise _unsupported(
                 "EXCEL_EMIT_UNSUPPORTED_OP",
@@ -223,13 +242,15 @@ def _emit_sem_expr(
         right = _emit_sem_expr(expr.right, table_name, column_types, valid_tables)
         return f"({left} {_OP_EMIT[expr.op]} {right})"
     if isinstance(expr, SemanticUnaryExpr):
-        if expr.op != "neg":
-            raise _unsupported(
-                "EXCEL_EMIT_UNSUPPORTED_OP",
-                "Logical NOT has no safe-subset Excel formula form",
-            )
         inner = _emit_sem_expr(expr.operand, table_name, column_types, valid_tables)
+        if expr.op == "not":
+            return f"NOT({inner})"
         return f"(-{inner})"
+    if isinstance(expr, SemanticIsNullExpr):
+        inner = _emit_sem_expr(expr.expr, table_name, column_types, valid_tables)
+        if expr.negated:
+            return f"NOT(ISBLANK({inner}))"
+        return f"ISBLANK({inner})"
     if isinstance(expr, SemanticIfExpr):
         condition = _emit_sem_expr(expr.condition, table_name, column_types, valid_tables)
         then_expr = _emit_sem_expr(expr.then_expr, table_name, column_types, valid_tables)
@@ -340,12 +361,21 @@ def _emit_filtered(
             )
         sum_str = _emit_sem_column_ref(base.column, table_name, valid_tables)
         return f"SUMIFS({sum_str}, {joined})"
+    if base.func == "avg" and base.column is not None:
+        if base.column.table is not None and base.column.table != table_name:
+            raise _unsupported(
+                "EXCEL_EMIT_CROSS_TABLE_FILTER",
+                f"AVERAGEIFS average range references table '{base.column.table}' instead of "
+                f"owning table '{table_name}'; cross-table filters are outside the safe subset",
+            )
+        avg_str = _emit_sem_column_ref(base.column, table_name, valid_tables)
+        return f"AVERAGEIFS({avg_str}, {joined})"
     if base.func == "count" and base.column is None:
         return f"COUNTIFS({joined})"
     raise _unsupported(
         "EXCEL_EMIT_UNSUPPORTED_FILTER",
         f"Filtered aggregation '{base.func}' has no safe-subset Excel formula form "
-        "(only SUMIFS and COUNTIFS are supported)",
+        "(only SUMIFS, AVERAGEIFS, and COUNTIFS are supported)",
     )
 
 
@@ -378,6 +408,11 @@ def _emit_etl_expr(expr: EtlExpr, table_name: str) -> str:
     if isinstance(expr, LiteralExpr):
         return _emit_literal_value(expr.value)
     if isinstance(expr, BinaryExpr):
+        if expr.op in {"and", "or"}:
+            fn = "AND" if expr.op == "and" else "OR"
+            left = _emit_etl_expr(expr.left, table_name)
+            right = _emit_etl_expr(expr.right, table_name)
+            return f"{fn}({left}, {right})"
         if expr.op not in _DEFINED_OPS:
             raise _unsupported(
                 "EXCEL_EMIT_UNSUPPORTED_OP",
@@ -387,17 +422,35 @@ def _emit_etl_expr(expr: EtlExpr, table_name: str) -> str:
         right = _emit_etl_expr(expr.right, table_name)
         return f"({left} {_OP_EMIT[expr.op]} {right})"
     if isinstance(expr, UnaryExpr):
-        if expr.op != "neg":
-            raise _unsupported(
-                "EXCEL_EMIT_UNSUPPORTED_OP",
-                "Logical NOT has no safe-subset Excel formula form",
-            )
-        return f"(-{_emit_etl_expr(expr.operand, table_name)})"
+        inner = _emit_etl_expr(expr.operand, table_name)
+        if expr.op == "not":
+            return f"NOT({inner})"
+        return f"(-{inner})"
+    if isinstance(expr, IsNullExpr):
+        inner = _emit_etl_expr(expr.expr, table_name)
+        if expr.negated:
+            return f"NOT(ISBLANK({inner}))"
+        return f"ISBLANK({inner})"
     if isinstance(expr, IfExpr):
         condition = _emit_etl_expr(expr.condition, table_name)
         then_expr = _emit_etl_expr(expr.then_expr, table_name)
         else_expr = _emit_etl_expr(expr.else_expr, table_name)
         return f"IF({condition}, {then_expr}, {else_expr})"
+    if isinstance(expr, FuncCallExpr):
+        fn = _ETL_FUNC_EMIT[expr.func]
+        if expr.func == "concat":
+            if not expr.args:
+                raise _unsupported(
+                    "EXCEL_EMIT_INVALID_ARITY",
+                    "CONCATENATE requires at least 1 argument, got 0",
+                )
+        elif len(expr.args) != 1:
+            raise _unsupported(
+                "EXCEL_EMIT_INVALID_ARITY",
+                f"{fn} requires exactly 1 argument, got {len(expr.args)}",
+            )
+        args_str = ", ".join(_emit_etl_expr(arg, table_name) for arg in expr.args)
+        return f"{fn}({args_str})"
     raise _unsupported(
         "EXCEL_EMIT_UNSUPPORTED_EXPR",
         f"ETL expression kind '{expr.kind}' cannot be represented as an Excel formula "
