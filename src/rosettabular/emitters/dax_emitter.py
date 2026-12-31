@@ -70,7 +70,7 @@ def _quote_table(name: str) -> str:
 
 def _format_column(col: ColumnExpr, table_name: str, *, in_row_context: bool) -> str:
     col_part = "[" + col.column.replace("]", "]]") + "]"
-    if col.table is None:
+    if col.table is None or col.table == table_name:
         return f"{_quote_table(table_name)}{col_part}"
     qualified = f"{_quote_table(col.table)}{col_part}"
     if in_row_context:
