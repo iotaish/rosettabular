@@ -29,7 +29,10 @@ from rosettabular.ir.etl_ir import (
     BinaryOp,
     ColumnRefExpr,
     EtlExpr,
+    EtlFuncName,
+    FuncCallExpr,
     IfExpr,
+    IsNullExpr,
     LiteralExpr,
     LiteralValue,
     UnaryExpr,
@@ -43,6 +46,7 @@ from rosettabular.ir.semantic_ir import (
     SemanticBinaryExpr,
     SemanticExpr,
     SemanticIfExpr,
+    SemanticIsNullExpr,
     SemanticLiteralExpr,
     SemanticUnaryExpr,
 )
@@ -83,6 +87,16 @@ _STRICT_FLOAT_RE = re.compile(
     r"^[+-]?(?:[0-9]+\.[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$|^[+-]?[0-9]+[eE][+-]?[0-9]+$"
 )
 _WILDCARD_CHARS: frozenset[str] = frozenset({"*", "?", "~"})
+_MAX_EXPR_DEPTH = 80
+_ROW_SCALAR_FUNCS: dict[str, EtlFuncName] = {
+    "UPPER": "upper",
+    "LOWER": "lower",
+    "TRIM": "trim",
+    "CONCATENATE": "concat",
+    "YEAR": "year",
+    "MONTH": "month",
+    "DAY": "day",
+}
 
 ExprT = TypeVar("ExprT")
 
@@ -502,6 +516,24 @@ class _BaseFormulaParser(Generic[ExprT]):
         self._pos = 0
         self._source_name = source_name
         self._table_name = table_name
+        self._expr_depth = 0
+
+    def _enter_expr(self) -> None:
+        self._expr_depth += 1
+        if self._expr_depth > _MAX_EXPR_DEPTH:
+            tok = self._peek()
+            raise ParseError(
+                make_diagnostic(
+                    "EXCEL_FORMULA_EXPRESSION_TOO_DEEP",
+                    f"Formula nesting exceeds maximum depth of {_MAX_EXPR_DEPTH}",
+                    source=self._source_name,
+                    line=tok.line,
+                    column=tok.column,
+                )
+            )
+
+    def _exit_expr(self) -> None:
+        self._expr_depth -= 1
 
     # -- node construction (implemented by context subclasses) -----------------
 
@@ -515,6 +547,12 @@ class _BaseFormulaParser(Generic[ExprT]):
         raise NotImplementedError
 
     def _if_expr(self, condition: ExprT, then_expr: ExprT, else_expr: ExprT) -> ExprT:
+        raise NotImplementedError
+
+    def _is_null(self, expr: ExprT, *, negated: bool = False) -> ExprT:
+        raise NotImplementedError
+
+    def _logical_not(self, operand: ExprT) -> ExprT:
         raise NotImplementedError
 
     def _parse_primary(self) -> ExprT:
@@ -578,6 +616,66 @@ class _BaseFormulaParser(Generic[ExprT]):
             )
         )
 
+    def _invalid_arity(self, message: str, tok: _Token) -> ParseError:
+        return ParseError(
+            make_diagnostic(
+                "EXCEL_FORMULA_INVALID_ARITY",
+                message,
+                source=self._source_name,
+                line=tok.line,
+                column=tok.column,
+            )
+        )
+
+    def _parse_call_args(self) -> list[ExprT]:
+        args: list[ExprT] = []
+        if not (self._peek().kind == "OP" and self._peek().value == ")"):
+            args.append(self._parse_comparison())
+            while self._match_op(","):
+                args.append(self._parse_comparison())
+        self._expect("OP", ")")
+        return args
+
+    def _parse_common_call(self, func: str, name_tok: _Token) -> ExprT | None:
+        if func == "IF":
+            args = self._parse_call_args()
+            if len(args) not in {2, 3}:
+                raise self._invalid_arity(
+                    f"IF requires 2 or 3 arguments, got {len(args)}",
+                    name_tok,
+                )
+            else_expr = args[2] if len(args) == 3 else self._literal(False)
+            return self._if_expr(args[0], args[1], else_expr)
+        if func in {"AND", "OR"}:
+            args = self._parse_call_args()
+            if len(args) < 2:
+                raise self._invalid_arity(
+                    f"{func} requires at least 2 arguments, got {len(args)}",
+                    name_tok,
+                )
+            op: BinaryOp = "and" if func == "AND" else "or"
+            acc = args[0]
+            for extra in args[1:]:
+                acc = self._binary(op, acc, extra)
+            return acc
+        if func == "NOT":
+            args = self._parse_call_args()
+            if len(args) != 1:
+                raise self._invalid_arity(
+                    f"NOT requires exactly 1 argument, got {len(args)}",
+                    name_tok,
+                )
+            return self._logical_not(args[0])
+        if func == "ISBLANK":
+            args = self._parse_call_args()
+            if len(args) != 1:
+                raise self._invalid_arity(
+                    f"ISBLANK requires exactly 1 argument, got {len(args)}",
+                    name_tok,
+                )
+            return self._is_null(args[0], negated=False)
+        return None
+
     # -- grammar ----------------------------------------------------------------
 
     def parse(self) -> ExprT:
@@ -588,13 +686,17 @@ class _BaseFormulaParser(Generic[ExprT]):
         return expr
 
     def _parse_comparison(self) -> ExprT:
-        left = self._parse_additive()
-        tok = self._peek()
-        if tok.kind == "OP" and tok.value in _COMPARISON_OPS:
-            self._advance()
-            right = self._parse_additive()
-            return self._binary(_COMPARISON_OPS[tok.value], left, right)
-        return left
+        self._enter_expr()
+        try:
+            left = self._parse_additive()
+            tok = self._peek()
+            if tok.kind == "OP" and tok.value in _COMPARISON_OPS:
+                self._advance()
+                right = self._parse_additive()
+                return self._binary(_COMPARISON_OPS[tok.value], left, right)
+            return left
+        finally:
+            self._exit_expr()
 
     def _parse_additive(self) -> ExprT:
         left = self._parse_multiplicative()
@@ -624,7 +726,11 @@ class _BaseFormulaParser(Generic[ExprT]):
 
     def _parse_unary(self) -> ExprT:
         if self._match_op("-"):
-            return self._unary("neg", self._parse_unary())
+            self._enter_expr()
+            try:
+                return self._unary("neg", self._parse_unary())
+            finally:
+                self._exit_expr()
         return self._parse_primary()
 
     def _parse_paren(self) -> ExprT:
@@ -656,6 +762,16 @@ class _AggregateFormulaParser(_BaseFormulaParser[SemanticExpr]):
         return SemanticIfExpr(
             kind="if", condition=condition, then_expr=then_expr, else_expr=else_expr
         )
+
+    def _is_null(self, expr: SemanticExpr, *, negated: bool = False) -> SemanticExpr:
+        return SemanticIsNullExpr(kind="is_null", expr=expr, negated=negated)
+
+    def _logical_not(self, operand: SemanticExpr) -> SemanticExpr:
+        if isinstance(operand, SemanticIsNullExpr):
+            return SemanticIsNullExpr(
+                kind="is_null", expr=operand.expr, negated=not operand.negated
+            )
+        return SemanticUnaryExpr(kind="unary", op="not", operand=operand)
 
     def _normalize_column(self, ref: _StructRef, tok: _Token) -> ColumnExpr:
         if ref.this_row:
@@ -749,15 +865,22 @@ class _AggregateFormulaParser(_BaseFormulaParser[SemanticExpr]):
                 filters=tuple(filters),
             )
 
-        if func == "IF":
-            condition = self._parse_comparison()
+        if func == "AVERAGEIFS":
+            avg_tok = self._peek()
+            avg_col = self._expect_column_arg(func, name_tok)
+            expected_table = self._check_same_table(avg_col, None, avg_tok, func)
             self._expect("OP", ",")
-            then_expr = self._parse_comparison()
-            else_expr: SemanticExpr = SemanticLiteralExpr(kind="literal", value=False)
-            if self._match_op(","):
-                else_expr = self._parse_comparison()
+            filters = self._parse_criteria_pairs(func, name_tok, expected_table=expected_table)
             self._expect("OP", ")")
-            return self._if_expr(condition, then_expr, else_expr)
+            return FilteredExpr(
+                kind="filtered",
+                expr=AggExpr(kind="agg", func="avg", column=avg_col),
+                filters=tuple(filters),
+            )
+
+        common = self._parse_common_call(func, name_tok)
+        if common is not None:
+            return common
 
         raise self._unsupported(
             "EXCEL_FORMULA_UNSUPPORTED_FUNCTION",
@@ -868,6 +991,14 @@ class _RowFormulaParser(_BaseFormulaParser[EtlExpr]):
     def _if_expr(self, condition: EtlExpr, then_expr: EtlExpr, else_expr: EtlExpr) -> EtlExpr:
         return IfExpr(kind="if", condition=condition, then_expr=then_expr, else_expr=else_expr)
 
+    def _is_null(self, expr: EtlExpr, *, negated: bool = False) -> EtlExpr:
+        return IsNullExpr(kind="is_null", expr=expr, negated=negated)
+
+    def _logical_not(self, operand: EtlExpr) -> EtlExpr:
+        if isinstance(operand, IsNullExpr):
+            return IsNullExpr(kind="is_null", expr=operand.expr, negated=not operand.negated)
+        return UnaryExpr(kind="unary", op="not", operand=operand)
+
     def _parse_primary(self) -> EtlExpr:
         tok = self._peek()
         if tok.kind == "OP" and tok.value == "(":
@@ -921,19 +1052,28 @@ class _RowFormulaParser(_BaseFormulaParser[EtlExpr]):
         name_tok = self._advance()
         func = name_tok.value.upper()
         self._expect("OP", "(")
-        if func == "IF":
-            condition = self._parse_comparison()
-            self._expect("OP", ",")
-            then_expr = self._parse_comparison()
-            else_expr: EtlExpr = LiteralExpr(kind="literal", value=False)
-            if self._match_op(","):
-                else_expr = self._parse_comparison()
-            self._expect("OP", ")")
-            return self._if_expr(condition, then_expr, else_expr)
+        common = self._parse_common_call(func, name_tok)
+        if common is not None:
+            return common
+        if func in _ROW_SCALAR_FUNCS:
+            args = self._parse_call_args()
+            if func == "CONCATENATE":
+                if not args:
+                    raise self._invalid_arity(
+                        "CONCATENATE requires at least 1 argument, got 0",
+                        name_tok,
+                    )
+            elif len(args) != 1:
+                raise self._invalid_arity(
+                    f"{func} requires exactly 1 argument, got {len(args)}",
+                    name_tok,
+                )
+            return FuncCallExpr(kind="func_call", func=_ROW_SCALAR_FUNCS[func], args=tuple(args))
         raise self._unsupported(
             "EXCEL_FORMULA_UNSUPPORTED_FUNCTION",
             f"Unsupported Excel function '{name_tok.value}' in a calculated column; "
-            "only IF is inside the formula safe subset",
+            "supported functions are IF, AND, OR, NOT, ISBLANK, UPPER, LOWER, TRIM, "
+            "CONCATENATE, YEAR, MONTH, and DAY",
             name_tok,
         )
 
