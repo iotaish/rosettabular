@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -28,6 +29,17 @@ from rosettabular.parsers import parse_dax, parse_m
 from rosettabular.projects.bundle import ProjectBundle, ir_dtype_to_polars
 
 _SYSTEM_TABLE_PREFIXES = ("LocalDateTable_", "DateTableTemplate_")
+_IS_PARAMETER_QUERY_RE = re.compile(r"\bIsParameterQuery\s*=", re.IGNORECASE)
+_LET_KEYWORD_RE = re.compile(r"\blet\b")
+
+
+def _is_m_query_expression(expr: str) -> bool:
+    """Return True when a model Expression entry represents a query (not a scalar parameter)."""
+    if not expr.strip():
+        return False
+    if _IS_PARAMETER_QUERY_RE.search(expr) is not None:
+        return False
+    return _LET_KEYWORD_RE.search(expr) is not None
 
 
 def _pandas_dtype_str_to_ir(dtype_str: str) -> DataType:
@@ -60,6 +72,13 @@ def _normalize_scalar(value: object) -> object:
         return None
     to_pydatetime = getattr(value, "to_pydatetime", None)
     if callable(to_pydatetime):
+        if getattr(value, "nanosecond", 0):
+            round_fn = getattr(value, "round", None)
+            if callable(round_fn):
+                rounded = round_fn("us")
+                rounded_to_py = getattr(rounded, "to_pydatetime", None)
+                if callable(rounded_to_py):
+                    return rounded_to_py()
         return to_pydatetime()
     item_fn = getattr(value, "item", None)
     if callable(item_fn):
@@ -265,6 +284,7 @@ def extract_from_pbixray_model(
         )
 
     pipelines: list[EtlPipeline] = []
+    seen_pipeline_names: set[str] = set()
     for rec in pq_records:
         tname = str(rec.get("TableName") or "")
         expr = str(rec.get("Expression") or "")
@@ -276,6 +296,28 @@ def extract_from_pbixray_model(
             source_name=f"{source_name}:power_query.{tname}",
         )
         pipelines.extend(parsed_etl.pipelines)
+        seen_pipeline_names.add(tname)
+        seen_pipeline_names.update(p.name for p in parsed_etl.pipelines)
+
+    m_param_records = _frame_to_records(getattr(model, "m_parameters", None))
+    for rec in m_param_records:
+        pname = str(rec.get("ParameterName") or rec.get("Name") or "")
+        expr = str(rec.get("Expression") or "")
+        if (
+            not pname
+            or _is_system_table(pname)
+            or pname in seen_pipeline_names
+            or not _is_m_query_expression(expr)
+        ):
+            continue
+        parsed_etl = parse_m(
+            expr,
+            pipeline_name=pname,
+            source_name=f"{source_name}:expression.{pname}",
+        )
+        pipelines.extend(parsed_etl.pipelines)
+        seen_pipeline_names.add(pname)
+        seen_pipeline_names.update(p.name for p in parsed_etl.pipelines)
 
     data_tables: dict[str, pl.DataFrame] = {}
     get_table = getattr(model, "get_table", None)

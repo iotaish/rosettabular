@@ -28,7 +28,11 @@ from rosettabular.parsers.tmdl_parser import parse_tmdl_partitions
 from rosettabular.projects.datamashup import decode_datamashup_bytes, extract_m_from_xlsx
 from rosettabular.projects.pbip_project import _parse_expressions_tmdl
 from rosettabular.projects.pbit_project import _TMSL_TYPE_TO_IR, _decode_pbit_text, _join_expr
-from rosettabular.projects.pbix_project import _frame_to_records, _is_system_table
+from rosettabular.projects.pbix_project import (
+    _frame_to_records,
+    _is_m_query_expression,
+    _is_system_table,
+)
 from rosettabular.projects.python_project import _has_executable_python
 
 AuditCategory = Literal["etl", "dimension", "measure", "relationship"]
@@ -239,12 +243,28 @@ def audit_pbixray_model(
         if tname and mname and not _is_system_table(tname):
             measures_by_table.setdefault(tname, set()).add(mname)
 
+    seen_pq_names: set[str] = set()
     for rec in pq_records:
         tname = str(rec.get("TableName") or "")
         expr = str(rec.get("Expression") or "")
         if not tname or _is_system_table(tname) or not expr.strip():
             continue
         items.append(_audit_m_item(tname, expr, source_name=source_name))
+        seen_pq_names.add(tname)
+
+    m_param_records = _frame_to_records(getattr(model, "m_parameters", None))
+    for rec in m_param_records:
+        pname = str(rec.get("ParameterName") or rec.get("Name") or "")
+        expr = str(rec.get("Expression") or "")
+        if (
+            not pname
+            or _is_system_table(pname)
+            or pname in seen_pq_names
+            or not _is_m_query_expression(expr)
+        ):
+            continue
+        items.append(_audit_m_item(pname, expr, source_name=source_name))
+        seen_pq_names.add(pname)
 
     for rec in calc_records:
         tname = str(rec.get("TableName") or "")

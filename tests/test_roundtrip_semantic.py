@@ -965,3 +965,22 @@ table sales
     with pytest.raises(UnsupportedSemanticsError) as exc_cp:
         parse_tmdl("table sales\n\tpartition p = calculated\n\t\tsource = sales\n")
     assert exc_cp.value.diagnostic.code == "TMDL_UNSUPPORTED_CALCULATED_PARTITION"
+
+
+def test_emit_dax_self_table_in_row_context_omits_related() -> None:
+    assert (
+        emit_dax(
+            ColumnExpr(table="sales", column="amount"),
+            table_name="sales",
+            in_row_context=True,
+        )
+        == "sales[amount]"
+    )
+    assert (
+        emit_dax(
+            ColumnExpr(table="products", column="category"),
+            table_name="sales",
+            in_row_context=True,
+        )
+        == "RELATED(products[category])"
+    )

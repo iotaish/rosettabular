@@ -1383,3 +1383,64 @@ def test_excel_write_cross_table_sumifs_falls_back_to_static(tmp_path: Path) -> 
         wb.close()
     assert isinstance(summary_map[("sales", "books_sales")], (int, float))
     assert summary_map[("sales", "books_sales")] == pytest.approx(300.0)
+
+
+def test_pbix_extractor_reads_auxiliary_m_parameters_and_skips_scalar_params() -> None:
+    """m_parameters M let queries are imported; IsParameterQuery scalar params are skipped."""
+    fake = _FakePBIXRay(
+        tables=["sales"],
+        schema=pd.DataFrame(
+            [{"TableName": "sales", "ColumnName": "amount", "PandasDataType": "float64"}]
+        ),
+        dax_columns=pd.DataFrame([]),
+        dax_measures=pd.DataFrame([]),
+        relationships=pd.DataFrame([]),
+        power_query=pd.DataFrame(
+            [
+                {
+                    "TableName": "sales",
+                    "Expression": (
+                        "let\n"
+                        '    Source = Parquet.Document(File.Contents("data/sales.parquet"))\n'
+                        "in\n"
+                        "    Source"
+                    ),
+                }
+            ]
+        ),
+        data={"sales": pd.DataFrame({"amount": [10.0]})},
+    )
+    fake.m_parameters = pd.DataFrame(  # type: ignore[attr-defined]
+        [
+            {
+                "ParameterName": "staging_helper",
+                "Expression": (
+                    "let\n"
+                    '    Source = Csv.Document(File.Contents("data/staging.csv"))\n'
+                    "in\n"
+                    "    Source"
+                ),
+            },
+            {
+                "ParameterName": "sales",
+                "Expression": (
+                    'let\n    Source = Csv.Document(File.Contents("data/dup.csv"))\nin\n    Source'
+                ),
+            },
+            {
+                "ParameterName": "DataFolder",
+                "Expression": (
+                    '"C:\\\\data" meta [IsParameterQuery=true, Type="Text", IsParameterQueryRequired=true]'
+                ),
+            },
+        ]
+    )
+
+    bundle = extract_from_pbixray_model(fake, project_name="expr_demo", source_name="expr.pbix")
+    assert [p.name for p in bundle.ir.etl.pipelines] == ["sales", "staging_helper"]
+    sales_pipe = bundle.ir.etl.pipelines[0]
+    assert isinstance(sales_pipe.steps[0], SourceStep)
+    assert sales_pipe.steps[0].format == "parquet"
+    helper_pipe = bundle.ir.etl.pipelines[1]
+    assert isinstance(helper_pipe.steps[0], SourceStep)
+    assert helper_pipe.steps[0].format == "csv"

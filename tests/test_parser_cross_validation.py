@@ -458,3 +458,23 @@ def test_dax_case_cross_validation(name: str, source: str, expected: set[str]) -
     assert not missing, (
         f"{name}: expected {sorted(missing)} but pbi-parsers AST has {sorted(pbi_functions)}"
     )
+
+
+@pytest.mark.parametrize(
+    "name,source",
+    [
+        (
+            "hash_table_empty_typed",
+            "let\n    Source = #table(type table [id = Int64.Type, x = Number.Type], {})\nin\n    Source",
+        ),
+        (
+            "hash_table_literal_list",
+            'let\n    Source = #table({"id", "x"}, {{1, 2.5}, {2, null}})\nin\n    Source',
+        ),
+    ],
+)
+def test_m_hash_table_cross_validation(name: str, source: str) -> None:
+    """Our #table(...) parse must agree with pbi-parsers on acceptance and function name."""
+    etl_ir = parse_m(source, source_name=f"{name}.m")
+    assert isinstance(etl_ir.pipelines[0].steps[0], LiteralTableStep)
+    assert "#table" in _pbi_m_functions(source)

@@ -559,3 +559,48 @@ def test_audit_pbit_and_pbip_edge_cases(tmp_path: Path) -> None:
     assert bom_rep.summary.unsupported == 0
     assert any(i.category == "relationship" and i.supported for i in bom_rep.items)
     assert any(i.category == "measure" and i.supported for i in bom_rep.items)
+
+
+def test_audit_pbixray_m_parameters_queries_and_scalar_skip() -> None:
+    class _MParamModel:
+        schema = pd.DataFrame([])
+        dax_columns = pd.DataFrame([])
+        dax_measures = pd.DataFrame([])
+        relationships = pd.DataFrame([])
+        power_query = pd.DataFrame(
+            [
+                {
+                    "TableName": "sales",
+                    "Expression": (
+                        "let\n"
+                        '    Source = Parquet.Document(File.Contents("data/sales.parquet"))\n'
+                        "in\n"
+                        "    Source"
+                    ),
+                }
+            ]
+        )
+        m_parameters = pd.DataFrame(
+            [
+                {
+                    "ParameterName": "helper_query",
+                    "Expression": (
+                        "let\n"
+                        '    Source = Csv.Document(File.Contents("data/helper.csv"))\n'
+                        "in\n"
+                        "    Source"
+                    ),
+                },
+                {
+                    "ParameterName": "EnvName",
+                    "Expression": (
+                        '"prod" meta [IsParameterQuery=true, Type="Text", IsParameterQueryRequired=true]'
+                    ),
+                },
+            ]
+        )
+
+    report = audit_pbixray_model(_MParamModel(), source_name="params.pbix")
+    etl_items = {item.name: item.supported for item in report.items if item.category == "etl"}
+    assert etl_items == {"sales": True, "helper_query": True}
+    assert report.summary.coverage_ratio == 1.0

@@ -327,6 +327,16 @@ def _tokenize(source: str, source_name: str) -> list[_Token]:
                     )
                 )
             continue
+        if ch == "#" and i + 1 < n and (source[i + 1].isalpha() or source[i + 1] == "_"):
+            start_line, start_cl = line, col
+            start = i
+            i += 2
+            col += 2
+            while i < n and (source[i].isalnum() or source[i] == "_"):
+                i += 1
+                col += 1
+            tokens.append(_Token("IDENT", source[start:i], start_line, start_cl))
+            continue
         if ch == '"':
             start_line, start_col = line, col
             i += 1
@@ -683,7 +693,7 @@ class _MParser:
                         raise UnsupportedSemanticsError(
                             make_diagnostic(
                                 "M_UNSUPPORTED_FROM_ROWS",
-                                "Table.FromRows must be the first step of the pipeline",
+                                "Literal table step (Table.FromRows / #table) must be the first step of the pipeline",
                                 source=self._source_name,
                                 line=rhs_tok.line,
                                 column=rhs_tok.column,
@@ -784,7 +794,7 @@ class _MParser:
             raise UnsupportedSemanticsError(
                 make_diagnostic(
                     "M_NON_LINEAR_PIPELINE",
-                    "Pipeline must start with a source, Table.FromRows, or Table.Combine step",
+                    "Pipeline must start with a source, Table.FromRows, #table, or Table.Combine step",
                     source=self._source_name,
                     line=head_tok.line,
                     column=head_tok.column,
@@ -1019,6 +1029,8 @@ class _MParser:
             return self._parse_replace_value()
         if func_name == "Table.FromRows":
             return _ParsedStep(input_name=None, step=self._parse_from_rows())
+        if func_name == "#table":
+            return _ParsedStep(input_name=None, step=self._parse_hash_table())
         if func_name == "Table.Combine":
             return _ParsedStep(input_name=None, step=self._parse_combine())
 
@@ -1029,7 +1041,7 @@ class _MParser:
                 source=self._source_name,
                 line=tok.line,
                 column=tok.column,
-                hint="Supported functions: Parquet/Csv/Excel source, FromRows, Combine, SelectColumns, RenameColumns, RemoveColumns, Distinct, ReplaceValue(null/ReplaceText), SelectRows, TransformColumnTypes, AddColumn, NestedJoin, ExpandTableColumn, Group, Sort",
+                hint="Supported functions: Parquet/Csv/Excel source, FromRows, #table, Combine, SelectColumns, RenameColumns, RemoveColumns, Distinct, ReplaceValue(null/ReplaceText), SelectRows, TransformColumnTypes, AddColumn, NestedJoin, ExpandTableColumn, Group, Sort",
             )
         )
 
@@ -1708,6 +1720,40 @@ class _MParser:
                 column=first.column,
             )
         )
+
+    def _parse_hash_table(self) -> LiteralTableStep:
+        tok = self._expect("IDENT", "#table")
+        self._expect("OP", "(")
+        first = self._peek()
+        if first.kind == "OP" and first.value == "{":
+            columns = self._parse_string_list()
+        elif first.kind == "KEYWORD" and first.value in {"type", "let"}:
+            columns = self._parse_table_type_columns()
+        else:
+            raise UnsupportedSemanticsError(
+                make_diagnostic(
+                    "M_UNSUPPORTED_HASH_TABLE",
+                    "#table requires a literal column list or 'type table [...]' as its first argument",
+                    source=self._source_name,
+                    line=first.line,
+                    column=first.column,
+                )
+            )
+        self._expect("OP", ",")
+        rows_tok = self._peek()
+        if rows_tok.kind != "OP" or rows_tok.value != "{":
+            raise UnsupportedSemanticsError(
+                make_diagnostic(
+                    "M_UNSUPPORTED_HASH_TABLE",
+                    "#table requires a literal row list as its second argument",
+                    source=self._source_name,
+                    line=rows_tok.line,
+                    column=rows_tok.column,
+                )
+            )
+        rows = self._parse_literal_rows()
+        self._expect("OP", ")")
+        return self._build_literal_table(tok, columns, rows)
 
     def _parse_literal_rows(self) -> list[list[LiteralValue]]:
         self._expect("OP", "{")
