@@ -7,18 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2027-01-01
+
 ### Added
 
-- English `README.md` with PyPI / Python / CI / MIT badges, Japanese `README.ja.md`, and `CHANGELOG.md`.
-- Python 3.13 and 3.14 support in CI matrix and package classifiers.
-- `.pbix` embedding for calculated columns (`DimensionIR`, including single-hop and multi-hop cross-table `RELATED(...)` lookups along unique many-to-one paths, materialized in table/column dependency order and re-stamped as `Type = 2` DAX columns) and explicit ETL M partition queries (`Partition.QueryDefinition` via `emit_m`, with auxiliary pipelines stored in the model `Expression` table, `PBIX_AUXILIARY_M_EMBEDDED_AS_EXPRESSION` warning, and symmetric read/audit support via `m_parameters` excluding `IsParameterQuery` scalar parameters).
-- Power Query M `#table(...)` literal table parsing (both column-list and `type table [...]` schema forms).
-- Excel formula safe-subset expansion: `AVERAGEIFS`, `AND`, `OR`, `NOT`, `ISBLANK` (with `NOT(ISBLANK(...))` negation folding) in both aggregate and row contexts, row scalar functions `UPPER`, `LOWER`, `TRIM`, `CONCATENATE`, `YEAR`, `MONTH`, `DAY`, arity validation (`EXCEL_FORMULA_INVALID_ARITY` / `EXCEL_EMIT_INVALID_ARITY`), and expression nesting depth guards (`EXCEL_FORMULA_EXPRESSION_TOO_DEEP`).
+- English `README.md` with PyPI / Python / CI / MIT badges, Japanese `README.ja.md`, and `CHANGELOG.md` (#15).
+- Python 3.13 and 3.14 support in CI matrix and package classifiers (#15).
+- `.pbix` embedding for calculated columns (`DimensionIR`, including single-hop and multi-hop cross-table `RELATED(...)` lookups along unique many-to-one paths, materialized in table/column dependency order and re-stamped as `Type = 2` DAX columns) and explicit ETL M partition queries (`Partition.QueryDefinition` via `emit_m`, with auxiliary pipelines stored in the model `Expression` table, `PBIX_AUXILIARY_M_EMBEDDED_AS_EXPRESSION` warning, and symmetric read/audit support via `m_parameters` excluding `IsParameterQuery` scalar parameters) (#16, #17).
+- Power Query M `#table(...)` literal table parsing (both column-list and `type table [...]` schema forms) (#17).
+- Excel formula safe-subset expansion: `AVERAGEIFS`, `AND`, `OR`, `NOT`, `ISBLANK` (with `NOT(ISBLANK(...))` negation folding) in both aggregate and row contexts, row scalar functions `UPPER`, `LOWER`, `TRIM`, `CONCATENATE`, `YEAR`, `MONTH`, `DAY`, arity validation (`EXCEL_FORMULA_INVALID_ARITY` / `EXCEL_EMIT_INVALID_ARITY`), and expression nesting depth guards (`EXCEL_FORMULA_EXPRESSION_TOO_DEEP`) (#18).
 
 ### Fixed
 
-- Self-table qualified `ColumnExpr(table=table_name, ...)` now emits `table[column]` instead of invalid `RELATED(table[column])` in DAX row context.
-- Rounded sub-microsecond residual nanoseconds when converting pandas `Timestamp` values in `.pbix` import, eliminating `UserWarning: Discarding nonzero nanoseconds in conversion`.
+- Self-table qualified `ColumnExpr(table=table_name, ...)` now emits `table[column]` instead of invalid `RELATED(table[column])` in DAX row context (#17).
+- Rounded sub-microsecond residual nanoseconds when converting pandas `Timestamp` values in `.pbix` import, eliminating `UserWarning: Discarding nonzero nanoseconds in conversion` (#17).
 
 ## [0.5.0] - 2026-12-21
 
@@ -53,6 +55,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Deterministic sanitization and roundtrip name restoration for non-identifier Polars pipeline names (#7).
 
-[Unreleased]: https://github.com/iotaish/rosettabular/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/iotaish/rosettabular/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/iotaish/rosettabular/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/iotaish/rosettabular/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/iotaish/rosettabular/releases/tag/v0.4.0
